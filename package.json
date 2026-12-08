@@ -1,0 +1,24 @@
+{
+  "name": "zerohold",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zerohold: Non-Custodial Web3 Stripe Infrastructure (Zero-Balance Atomic Split & Dual-Rail Stablecoin Gateway)",
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev --parallel",
+    "test": "turbo run test",
+    "typecheck": "turbo run typecheck",
+    "db:migrate": "pnpm --filter @zerohold/db migrate",
+    "db:seed": "pnpm --filter @zerohold/db seed"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "turbo": "^2.3.3",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

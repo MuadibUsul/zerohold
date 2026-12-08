@@ -1,0 +1,108 @@
+name: zerohold-prod
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: zerohold
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-zerohold_prod_secret}
+      POSTGRES_DB: zerohold
+    ports:
+      - "5432:5432"
+    volumes:
+      - zerohold_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zerohold -d zerohold"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - zerohold_redisdata:/data
+
+  api-gateway:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    command: ["pnpm", "--filter", "@zerohold/api-gateway", "start"]
+    environment:
+      DATABASE_URL: postgresql://zerohold:${POSTGRES_PASSWORD:-zerohold_prod_secret}@postgres:5432/zerohold
+      REDIS_URL: redis://redis:6379
+      API_PORT: "4000"
+      NEXT_PUBLIC_CHECKOUT_URL: ${NEXT_PUBLIC_CHECKOUT_URL:-http://localhost:3001}
+      QUOTE_SIGNER_PRIVATE_KEY: ${QUOTE_SIGNER_PRIVATE_KEY}
+      ENCRYPTION_KEY_HEX: ${ENCRYPTION_KEY_HEX}
+      BASE_ROUTER_ADDRESS: ${BASE_ROUTER_ADDRESS}
+      ARBITRUM_ROUTER_ADDRESS: ${ARBITRUM_ROUTER_ADDRESS}
+      BASE_RPC_PRIMARY: ${BASE_RPC_PRIMARY:-https://mainnet.base.org}
+      BASE_RPC_FALLBACK: ${BASE_RPC_FALLBACK:-https://base.llamarpc.com}
+    ports:
+      - "4000:4000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  worker-indexer:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    command: ["pnpm", "--filter", "@zerohold/worker-indexer", "start"]
+    environment:
+      DATABASE_URL: postgresql://zerohold:${POSTGRES_PASSWORD:-zerohold_prod_secret}@postgres:5432/zerohold
+      REDIS_URL: redis://redis:6379
+      ENABLE_LIVE_MAINNET_POLLING: "true"
+      BASE_ROUTER_ADDRESS: ${BASE_ROUTER_ADDRESS}
+      ARBITRUM_ROUTER_ADDRESS: ${ARBITRUM_ROUTER_ADDRESS}
+      PLATFORM_SOLANA_FEE_WALLET: ${PLATFORM_SOLANA_FEE_WALLET}
+      BASE_RPC_PRIMARY: ${BASE_RPC_PRIMARY:-https://mainnet.base.org}
+      BASE_RPC_FALLBACK: ${BASE_RPC_FALLBACK:-https://base.llamarpc.com}
+      ARBITRUM_RPC_PRIMARY: ${ARBITRUM_RPC_PRIMARY:-https://arb1.arbitrum.io/rpc}
+      ARBITRUM_RPC_FALLBACK: ${ARBITRUM_RPC_FALLBACK:-https://arbitrum.llamarpc.com}
+      SOLANA_RPC_PRIMARY: ${SOLANA_RPC_PRIMARY:-https://api.mainnet-beta.solana.com}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  web-dashboard:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    command: ["pnpm", "--filter", "@zerohold/web-dashboard", "start"]
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000}
+      NEXT_PUBLIC_CHECKOUT_URL: ${NEXT_PUBLIC_CHECKOUT_URL:-http://localhost:3001}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api-gateway
+
+  checkout-hosted:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    command: ["pnpm", "--filter", "@zerohold/checkout-hosted", "start"]
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000}
+    ports:
+      - "3001:3001"
+    depends_on:
+      - api-gateway
+
+volumes:
+  zerohold_pgdata:
+  zerohold_redisdata:
