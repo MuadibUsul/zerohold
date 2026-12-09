@@ -47,7 +47,8 @@ export default function TermsPage() {
         <li>
           You may not use the Services if you are, or act on behalf of, a person on any sanctions list maintained by the U.S.
           Office of Foreign Assets Control (OFAC), the United Nations, the European Union or the United Kingdom, or if you
-          are located in, organized in or ordinarily resident in a comprehensively sanctioned country or region.
+          are located in, organized in or ordinarily resident in a sanctioned or excluded jurisdiction (including KP, IR, CU,
+          SY, RU, BY, Crimea/DNR/LNR, Mainland China, or the State of New York, enforced at the edge via <code>HTTP 451</code>).
         </li>
         <li>
           You are responsible for determining whether your use of the Services is lawful where you operate. The Services
@@ -59,10 +60,11 @@ export default function TermsPage() {
       <p>Zerohold provides technology that lets merchants accept stablecoin payments. Specifically:</p>
       <ul>
         <li>
-          <strong>No custody.</strong> Payments are executed by smart contracts or blockchain transactions that transfer
-          funds from the payer&apos;s wallet directly to the merchant&apos;s designated wallet, with the protocol fee split
-          in the same transaction. Mosiken never takes possession of, controls or holds merchant or customer funds, and
-          never stores wallet private keys or seed phrases.
+          <strong>No custody or independent control.</strong> Payments are executed by immutable smart contracts or native
+          blockchain transactions that transfer funds directly from the payer&apos;s wallet to the merchant&apos;s designated
+          wallet. Subscription contracts operate via permissionless open-keeper execution with zero administrative keys and
+          unconditional on-chain subscriber revocation. Mosiken never takes possession of, controls or holds merchant or
+          customer funds, and never stores wallet private keys or seed phrases.
         </li>
         <li>
           <strong>Not a financial institution.</strong> Mosiken is not a bank, money transmitter, payment processor of
@@ -98,9 +100,11 @@ export default function TermsPage() {
       <h2 id="fees">5. Fees, credits and taxes</h2>
       <ul>
         <li>
-          <strong>Routing fee.</strong> Unless otherwise agreed in writing, the protocol fee is 0.40% of each successful
-          on-chain payment routed through the Services, deducted atomically within the payment transaction. The router
-          contract enforces a hard maximum fee of 2.00%, which cannot be exceeded.
+          <strong>Fee routing modes.</strong> By default, the Services operate in <code>SAAS_DIRECT</code> mode with a
+          0.00% (<code>0 bps</code>) on-chain routing fee, transferring 100% of payer funds directly to your wallet and
+          monetized off-chain via flat SaaS plans or API metering. If you explicitly opt into <code>PROTOCOL_SPLIT</code>{" "}
+          mode (for example, 0.40%), the agreed percentage and fee recipient are committed in the payer&apos;s signed
+          transaction, and the immutable smart contract enforces a hard ceiling of 1.00% (<code>MAX_FEE_BPS = 100</code>).
         </li>
         <li>
           <strong>Prepaid credits.</strong> For payment methods where an atomic split is not possible (for example, direct
@@ -140,13 +144,15 @@ export default function TermsPage() {
         <li>Verify webhook signatures and confirm payments on-chain before fulfilling high-value orders.</li>
       </ul>
 
-      <h2 id="compliance">7. Sanctions screening and compliance tooling</h2>
+      <h2 id="compliance">7. Sanctions screening, KYT quarantine and geo-fencing</h2>
       <p>
-        The Services screen EVM wallet addresses against public Chainalysis on-chain sanctions oracles (including{" "}
-        <code>0x3A91…739B</code> on Base and <code>0x40C5…C8fb</code> on other supported EVM chains) and Solana addresses
-        against OFAC SDN sanctions lists, using a fail-closed policy: if screening fails or an oracle is unreachable,
-        quote generation and wallet binding are paused, and passive incoming transfers (such as direct exchange transfers
-        or Solana transfers) are placed in <code>COMPLIANCE_HOLD</code> rather than automatically marked paid.
+        The Services enforce <code>HTTP 451</code> Geo-IP exclusions at the edge and screen wallet addresses across merchant
+        onboarding, checkout session creation, and on-chain settlement indexing against deterministic OFAC SDN sets, public
+        Chainalysis on-chain sanctions oracles (including <code>0x3A91…739B</code> on Base and <code>0x40C5…C8fb</code> on
+        other supported EVM chains), and optional KYT risk-score adapters. If a flagged wallet transfers funds directly
+        on-chain bypassing the hosted interface, the indexer transitions the session to{" "}
+        <code>COMPLIANCE_QUARANTINED</code>, suppresses <code>checkout.session.completed</code> webhook dispatch, and writes
+        an immutable compliance audit log.
       </p>
       <p>
         Sanctions screening checks designated sanctions lists and prohibited mixer addresses only; it does{" "}

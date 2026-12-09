@@ -8,13 +8,18 @@ import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
+interface ISanctionsList {
+    function isSanctioned(address addr) external view returns (bool);
+}
+
 /// @title ZeroholdRouter
-/// @notice Zero-balance immutable non-custodial atomic payment splitter with EIP-712 quote verification
-///         and try/catch EIP-2612 Permit mempool front-running DoS immunity.
+/// @notice Zero-balance, zero-admin immutable non-custodial payment router with EIP-712 quote verification,
+///         optional on-chain sanctions oracle screening, SAAS_DIRECT (0-fee) support, and try/catch EIP-2612
+///         Permit mempool front-running DoS immunity.
 contract ZeroholdRouter is EIP712, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
-    uint256 public constant MAX_FEE_BPS = 200; // Protocol hard cap: platform routing fee can NEVER exceed 2.00%
+    uint256 public constant MAX_FEE_BPS = 100; // Protocol hard cap: optional split fee can NEVER exceed 1.00%
     uint256 public constant BPS_DENOMINATOR = 10_000;
 
     bytes32 public constant ORDER_QUOTE_TYPEHASH = keccak256(
@@ -23,6 +28,7 @@ contract ZeroholdRouter is EIP712, ReentrancyGuard {
 
     address public immutable quoteSigner;
     address public immutable feeRecipient;
+    address public immutable sanctionsOracle;
 
     mapping(bytes32 => bool) public settledSessions;
 
@@ -57,11 +63,17 @@ contract ZeroholdRouter is EIP712, ReentrancyGuard {
     error FeeExceedsProtocolCap();
     error InvalidQuoteSignature();
     error DeflationaryTokenUnsupported();
+    error SanctionedAddress();
 
-    constructor(address _quoteSigner, address _feeRecipient) EIP712("ZeroholdRouter", "1") {
-        if (_quoteSigner == address(0) || _feeRecipient == address(0)) revert InvalidRecipient();
+    constructor(
+        address _quoteSigner,
+        address _feeRecipient,
+        address _sanctionsOracle
+    ) EIP712("ZeroholdRouter", "1") {
+        if (_quoteSigner == address(0)) revert InvalidRecipient();
         quoteSigner = _quoteSigner;
         feeRecipient = _feeRecipient;
+        sanctionsOracle = _sanctionsOracle;
     }
 
     /// @notice Standard payment entrypoint (requires prior ERC20 approve)
@@ -94,8 +106,16 @@ contract ZeroholdRouter is EIP712, ReentrancyGuard {
         if (block.timestamp > quote.deadline) revert QuoteExpired();
         if (settledSessions[quote.sessionId]) revert SessionAlreadySettled();
         if (quote.merchant == address(0) || quote.totalAmount == 0) revert InvalidRecipient();
+        if (quote.feeAmount > 0 && feeRecipient == address(0)) revert InvalidRecipient();
         if (quote.feeAmount * BPS_DENOMINATOR > quote.totalAmount * MAX_FEE_BPS) {
             revert FeeExceedsProtocolCap();
+        }
+
+        if (sanctionsOracle != address(0)) {
+            ISanctionsList oracle = ISanctionsList(sanctionsOracle);
+            if (oracle.isSanctioned(msg.sender) || oracle.isSanctioned(quote.merchant)) {
+                revert SanctionedAddress();
+            }
         }
 
         bytes32 structHash = keccak256(
@@ -118,7 +138,8 @@ contract ZeroholdRouter is EIP712, ReentrancyGuard {
         IERC20 token = IERC20(quote.token);
         uint256 merchantBefore = token.balanceOf(quote.merchant);
 
-        // Atomic 2-leg direct transfer: this contract never holds 1 wei of user funds
+        // Direct atomic transfer: in SAAS_DIRECT mode (feeAmount == 0), 100% flows Payer -> Merchant
+        // with zero protocol fee leg; this contract never holds 1 wei of user funds.
         token.safeTransferFrom(msg.sender, quote.merchant, merchantAmount);
         if (quote.feeAmount > 0) {
             token.safeTransferFrom(msg.sender, feeRecipient, quote.feeAmount);

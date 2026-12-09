@@ -22,5 +22,7 @@ RUN pnpm build
 
 FROM base AS runner
 ENV NODE_ENV=production
-COPY --from=builder /app /app
+COPY --from=builder --chown=node:node /app /app
+# LOW-01: Run runtime containers as unprivileged non-root user
+USER node
 EXPOSE 3000 3001 4000

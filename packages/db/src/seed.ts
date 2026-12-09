@@ -75,7 +75,7 @@ export const OFFICIAL_SUPPORTED_TOKENS: SupportedTokenSeed[] = [
     chain: "bsc",
     symbol: "USDT",
     tokenAddress: "0x55d398326f99059ff775485246999027b3197955",
-    decimals: 18, // High-risk 18-decimal precision explicitly tested & supported
+    decimals: 18,
     supportsEip2612: false,
     requiredConfirmations: 15,
   },
@@ -89,10 +89,10 @@ export const OFFICIAL_SUPPORTED_TOKENS: SupportedTokenSeed[] = [
   },
 ];
 
-export const DEMO_MERCHANT_SECRET_KEY = "sk_live_zerohold_sandbox_demo_key_2026";
-export const DEMO_MERCHANT_PUBLISHABLE_KEY = "pk_live_zerohold_sandbox_demo_2026";
+export const DEMO_MERCHANT_SECRET_KEY = "zh_mk_test_zerohold_sandbox_demo_key_2026";
+export const DEMO_MERCHANT_PUBLISHABLE_KEY = "zh_pk_test_zerohold_sandbox_demo_2026";
 export const DEMO_MERCHANT_ID = "merch_sandbox_01";
-export const DEMO_WEBHOOK_SECRET = "whsec_zerohold_demo_hmac_secret_2026";
+export const DEMO_WEBHOOK_SECRET = "zh_whsec_zerohold_demo_hmac_secret_2026";
 
 export async function seedSupportedTokens(db: DbPoolLike): Promise<void> {
   for (const t of OFFICIAL_SUPPORTED_TOKENS) {
@@ -123,32 +123,37 @@ export async function seedDemoMerchant(db: DbPoolLike): Promise<void> {
     .createHash("sha256")
     .update(DEMO_MERCHANT_SECRET_KEY, "utf8")
     .digest("hex");
+  const loopbackIpHash = crypto
+    .createHash("sha256")
+    .update("127.0.0.1", "utf8")
+    .digest("hex");
 
   await db.query(
     `INSERT INTO merchants (
        id, email, name, publishable_key, api_key_prefix, api_key_sha256,
-       webhook_url, webhook_secret_encrypted, fee_bps, credit_balance_micro_usd
+       webhook_url, webhook_secret_encrypted, fee_bps, fee_routing_mode,
+       credit_balance_micro_usd, tos_accepted_at, tos_version, tos_ip_hash
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 40, 5000000)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, 'SAAS_DIRECT', 5000000, NOW(), '2026-04-v2', $9)
      ON CONFLICT (id) DO NOTHING`,
     [
       DEMO_MERCHANT_ID,
       "billing@acme.example",
       "Acme Cloud",
       DEMO_MERCHANT_PUBLISHABLE_KEY,
-      DEMO_MERCHANT_SECRET_KEY.slice(0, 16),
+      DEMO_MERCHANT_SECRET_KEY.slice(0, 18),
       apiKeySha256,
       "http://localhost:4000/v1/demo/webhook-sink",
       DEMO_WEBHOOK_SECRET,
+      loopbackIpHash,
     ],
   );
 
-  // Seed initial $5.00 Credit Tank ledger entry if missing
   await db.query(
     `INSERT INTO credit_ledger_entries (
        id, merchant_id, delta_micro_usd, balance_after, entry_type, note
      )
-     VALUES ('crd_starter_sandbox', $1, 5000000, 5000000, 'STARTER_GRANT', 'Starter $5.00 Rail B Routing Credit ($1,250 free GMV)')
+     VALUES ('crd_starter_sandbox', $1, 5000000, 5000000, 'STARTER_GRANT', 'Starter $5.00 SaaS Session & Metering Credit')
      ON CONFLICT (id) DO NOTHING`,
     [DEMO_MERCHANT_ID],
   );

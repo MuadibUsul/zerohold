@@ -1,7 +1,146 @@
 import crypto from "node:crypto";
+import dns from "node:dns/promises";
+import net from "node:net";
 import { decryptSecret, formatMicroUsd } from "@zerohold/core-ledger";
 import type { DbClientLike, DbPoolLike } from "@zerohold/db";
 import { signZeroholdWebhook, type ZeroholdWebhookEvent } from "@zerohold/sdk";
+
+const BLOCKED_INTERNAL_HOSTNAMES = new Set([
+  "localhost",
+  "postgres",
+  "redis",
+  "api-gateway",
+  "worker-indexer",
+  "web-dashboard",
+  "checkout-hosted",
+  "metadata.google.internal",
+  "metadata",
+  "instance-data",
+]);
+
+export function isPrivateOrReservedIp(ip: string): boolean {
+  const normalized = ip.trim().toLowerCase();
+  // Unwrap IPv4-mapped IPv6 addresses like ::ffff:127.0.0.1 or ::ffff:169.254.169.254
+  if (normalized.startsWith("::ffff:")) {
+    const v4Part = normalized.slice(7);
+    if (net.isIPv4(v4Part)) return isPrivateOrReservedIp(v4Part);
+    // Hex form ::ffff:7f00:1
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v4Part);
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1]!, 16);
+      const lo = parseInt(hexMatch[2]!, 16);
+      return isPrivateOrReservedIp(
+        `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`,
+      );
+    }
+  }
+
+  if (net.isIPv4(normalized)) {
+    const parts = normalized.split(".").map(Number);
+    const [a = 0, b = 0] = parts;
+    if (a === 0 || a === 10 || a === 127) return true; // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 Cloud IMDS / link-local
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 Docker & RFC1918
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+    if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
+    if (a >= 224) return true; // Multicast & reserved
+    return false;
+  }
+
+  if (net.isIPv6(normalized)) {
+    if (normalized === "::" || normalized === "::1") return true;
+    if (normalized.startsWith("fc") || normalized.startsWith("fd")) return true; // fc00::/7 ULA
+    if (
+      normalized.startsWith("fe8") ||
+      normalized.startsWith("fe9") ||
+      normalized.startsWith("fea") ||
+      normalized.startsWith("feb")
+    ) {
+      return true; // fe80::/10 link-local
+    }
+    if (normalized.startsWith("ff")) return true; // multicast
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * SSRF Guard (HIGH-01): Validates webhook destination URLs before persistence and before delivery.
+ * Blocks private RFC1918 networks, loopback, cloud metadata (169.254.169.254), internal container names,
+ * non-HTTP(S) schemes, and embedded credentials. Allows the in-process demo sink ONLY when explicitly enabled
+ * in non-production sandbox mode.
+ */
+export async function assertSafeWebhookUrl(
+  rawUrl: string,
+  options?: {
+    allowInProcessDemoSink?: boolean;
+    resolveDns?: boolean;
+  },
+): Promise<string> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error("Invalid webhook URL format");
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error("Webhook URL must not contain embedded credentials");
+  }
+
+  const isProd = process.env.NODE_ENV === "production";
+  const isInProcessDemoSink =
+    !isProd &&
+    (options?.allowInProcessDemoSink ?? true) &&
+    (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") &&
+    parsed.pathname === "/v1/demo/webhook-sink";
+
+  if (isInProcessDemoSink) {
+    return parsed.toString();
+  }
+
+  if (isProd && parsed.protocol !== "https:") {
+    throw new Error("Webhook URL must use https:// in production");
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error("Webhook URL must use https:// (or http:// in non-production)");
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    BLOCKED_INTERNAL_HOSTNAMES.has(host) ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".localhost")
+  ) {
+    throw new Error(`SSRF Guard: Webhook destination hostname "${host}" is restricted`);
+  }
+
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error(`SSRF Guard: Private, loopback, or metadata IP "${host}" is forbidden`);
+    }
+    return parsed.toString();
+  }
+
+  if (options?.resolveDns ?? true) {
+    const records = await dns.lookup(host, { all: true, verbatim: true });
+    if (records.length === 0) {
+      throw new Error(`SSRF Guard: Unable to resolve webhook hostname "${host}"`);
+    }
+    for (const rec of records) {
+      if (isPrivateOrReservedIp(rec.address)) {
+        throw new Error(
+          `SSRF Guard: Hostname "${host}" resolved to restricted internal IP`,
+        );
+      }
+    }
+  }
+
+  return parsed.toString();
+}
 
 /**
  * Exact 8-attempt exponential backoff schedule from engineering spec Section 7.5:
@@ -17,7 +156,8 @@ export async function enqueueSessionWebhookEvent(
       | "checkout.session.completed"
       | "checkout.session.underpaid"
       | "checkout.session.expired"
-      | "checkout.session.compliance_hold";
+      | "checkout.session.compliance_hold"
+      | "checkout.session.compliance_quarantined";
   },
 ): Promise<string | null> {
   const res = await client.query<{
@@ -52,13 +192,20 @@ export async function enqueueSessionWebhookEvent(
 
   const s = res.rows[0];
   if (!s) return null;
-  if (input.eventType === "checkout.session.completed" && s.webhook_enqueued) {
+  // Workstream 4.3: Strictly suppress checkout.session.completed on quarantined or held sessions!
+  if (
+    input.eventType === "checkout.session.completed" &&
+    (s.webhook_enqueued || s.status === "COMPLIANCE_QUARANTINED" || s.status === "COMPLIANCE_HOLD")
+  ) {
     return null;
   }
-  if (input.eventType === "checkout.session.compliance_hold") {
+  if (
+    input.eventType === "checkout.session.compliance_hold" ||
+    input.eventType === "checkout.session.compliance_quarantined"
+  ) {
     const existingHold = await client.query<{ id: string }>(
-      `SELECT id FROM webhook_events WHERE session_id = $1 AND event_type = 'checkout.session.compliance_hold' LIMIT 1`,
-      [input.sessionId],
+      `SELECT id FROM webhook_events WHERE session_id = $1 AND event_type = $2 LIMIT 1`,
+      [input.sessionId, input.eventType],
     );
     if (existingHold.rows.length > 0) return null;
   }
@@ -72,7 +219,7 @@ export async function enqueueSessionWebhookEvent(
     [input.sessionId],
   );
 
-  const eventId = `evt_live_${crypto.randomBytes(12).toString("hex")}`;
+  const eventId = `zh_evt_live_${crypto.randomBytes(12).toString("hex")}`;
   const payload: ZeroholdWebhookEvent = {
     id: eventId,
     object: "event",
@@ -125,7 +272,7 @@ export async function enqueueLowCreditWebhookEvent(
   merchantId: string,
   balanceMicroUsd: bigint,
 ): Promise<string> {
-  const eventId = `evt_live_${crypto.randomBytes(12).toString("hex")}`;
+  const eventId = `zh_evt_live_${crypto.randomBytes(12).toString("hex")}`;
   const payload: ZeroholdWebhookEvent = {
     id: eventId,
     object: "event",
@@ -154,12 +301,14 @@ export async function enqueueLowCreditWebhookEvent(
 
 export class WebhookDeliveryEngine {
   private readonly fetchFn: typeof fetch;
+  private readonly hasCustomFetch: boolean;
 
   constructor(
     private readonly db: DbPoolLike,
     options?: { fetchImpl?: typeof fetch },
   ) {
     this.fetchFn = options?.fetchImpl ?? fetch;
+    this.hasCustomFetch = Boolean(options?.fetchImpl);
   }
 
   async deliverSingleEvent(eventId: string): Promise<{
@@ -207,15 +356,20 @@ export class WebhookDeliveryEngine {
     }
 
     try {
+      await assertSafeWebhookUrl(ev.webhook_url, {
+        allowInProcessDemoSink: process.env.NODE_ENV !== "production",
+        resolveDns: !this.hasCustomFetch,
+      });
+
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 8_000);
       const response = await this.fetchFn(ev.webhook_url, {
         method: "POST",
+        redirect: "error", // HIGH-01: Never follow 30x redirects into internal metadata / RFC1918 targets
         headers: {
           "content-type": "application/json",
-          "user-agent": "Zerohold-Webhook/1.0 (+https://zerohold.dev/webhooks)",
+          "user-agent": "Zerohold-Webhook/2.0 (+https://zeroholdpay.com/webhooks)",
           "zerohold-signature": signatureHeader,
-          "stripe-signature": signatureHeader, // Dual header for 1:1 Stripe migration compatibility
         },
         body: rawBody,
         signal: controller.signal,

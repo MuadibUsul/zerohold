@@ -40,3 +40,15 @@ contract MockDeflationaryToken is ERC20 {
         }
     }
 }
+
+contract MockSanctionsOracle {
+    mapping(address => bool) private _sanctioned;
+
+    function setSanctioned(address subject, bool flagged) external {
+        _sanctioned[subject] = flagged;
+    }
+
+    function isSanctioned(address subject) external view returns (bool) {
+        return _sanctioned[subject];
+    }
+}

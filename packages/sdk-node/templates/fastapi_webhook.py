@@ -3,7 +3,7 @@ import hmac, hashlib, time
 from fastapi import FastAPI, Header, HTTPException, Request
 
 app = FastAPI()
-WEBHOOK_SECRET = "whsec_your_secret"
+WEBHOOK_SECRET = "zh_whsec_your_secret"
 
 @app.post("/webhooks/zerohold")
 async def zerohold_webhook(request: Request, zerohold_signature: str = Header(...)):

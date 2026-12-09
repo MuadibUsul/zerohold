@@ -1,5 +1,5 @@
 -- Extended Zerohold production tables: Publishable Keys, Credit Tank Ledger, Webhook Delivery Engine,
--- Non-Custodial Refund Records, 2FA Wallet Security Audit, Phase 3 Subscriptions & Phase 4 x402 Receipts
+-- Non-Custodial Refund Records, 2FA Wallet Security Audit, Open-Keeper Subscriptions & x402 Receipts
 
 ALTER TABLE merchants ADD COLUMN IF NOT EXISTS publishable_key TEXT UNIQUE;
 ALTER TABLE merchants ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN NOT NULL DEFAULT FALSE;
@@ -10,7 +10,7 @@ ALTER TABLE checkout_sessions ADD COLUMN IF NOT EXISTS credit_deducted BOOLEAN N
 ALTER TABLE checkout_sessions ADD COLUMN IF NOT EXISTS webhook_enqueued BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE checkout_sessions ADD COLUMN IF NOT EXISTS cross_chain_origin TEXT;
 
--- 7. Credit Tank 预充算力池流水表（双轨计费可追溯账本）
+-- 7. Credit Tank ledger entries
 CREATE TABLE IF NOT EXISTS credit_ledger_entries (
   id                TEXT PRIMARY KEY,
   merchant_id       TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
@@ -23,12 +23,12 @@ CREATE TABLE IF NOT EXISTS credit_ledger_entries (
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 8. 对齐 Stripe 规范的 Webhook 事件与指数退避投递队列记录
+-- 8. HMAC-SHA256 signed webhook events & 8-attempt exponential backoff queue
 CREATE TABLE IF NOT EXISTS webhook_events (
-  id                TEXT PRIMARY KEY,            -- evt_live_xxx
+  id                TEXT PRIMARY KEY,
   merchant_id       TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
   session_id        TEXT REFERENCES checkout_sessions(id),
-  event_type        TEXT NOT NULL,               -- checkout.session.completed, checkout.session.underpaid, credit.balance.low
+  event_type        TEXT NOT NULL,
   payload_json      JSONB NOT NULL,
   signature_header  TEXT,
   status            TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'DELIVERED', 'RETRYING', 'FAILED')),
@@ -45,9 +45,9 @@ CREATE INDEX IF NOT EXISTS idx_webhook_events_due
 ON webhook_events (status, next_retry_at)
 WHERE status IN ('PENDING', 'RETRYING');
 
--- 9. 非托管退款链上登记表 (/v1/refunds/record)
+-- 9. Non-custodial direct refund registration ledger (/v1/refunds/record)
 CREATE TABLE IF NOT EXISTS refund_records (
-  id                TEXT PRIMARY KEY,            -- re_live_xxx
+  id                TEXT PRIMARY KEY,
   session_id        TEXT NOT NULL REFERENCES checkout_sessions(id),
   merchant_id       TEXT NOT NULL REFERENCES merchants(id),
   chain             chain_id NOT NULL,
@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS refund_records (
   UNIQUE (chain, refund_tx_hash)
 );
 
--- 10. 商户收款地址变更二次验证与 24h 安全通知审计表
+-- 10. Merchant payout wallet modification 2FA & security audit trail
 CREATE TABLE IF NOT EXISTS wallet_security_logs (
   id                TEXT PRIMARY KEY,
   merchant_id       TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
@@ -74,9 +74,9 @@ CREATE TABLE IF NOT EXISTS wallet_security_logs (
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 11. Phase 3: 非托管限额周期订阅授权表 (Permit2 / EIP-7702 Bounded Allowance)
+-- 11. Permissionless open-keeper EIP-712 subscription mandates
 CREATE TABLE IF NOT EXISTS subscription_mandates (
-  id                       TEXT PRIMARY KEY,     -- sub_live_xxx
+  id                       TEXT PRIMARY KEY,
   merchant_id              TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
   subscriber_address       TEXT NOT NULL,
   customer_email           TEXT,
@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS subscription_mandates (
   token_symbol             TEXT NOT NULL,
   amount_usd_micro         BIGINT NOT NULL,
   max_amount_per_period    NUMERIC(78, 0) NOT NULL,
-  period_seconds           INTEGER NOT NULL DEFAULT 2592000, -- 30 days
+  period_seconds           INTEGER NOT NULL DEFAULT 2592000,
   allowance_signature      TEXT NOT NULL,
   status                   TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'PAST_DUE', 'CANCELED')),
   current_period_end       TIMESTAMPTZ NOT NULL,
@@ -93,9 +93,9 @@ CREATE TABLE IF NOT EXISTS subscription_mandates (
   created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 12. Phase 4: AI Agent HTTP 402 (x402) 微支付防重放凭证表
+-- 12. Machine-to-machine HTTP 402 (x402) replay-guarded receipts
 CREATE TABLE IF NOT EXISTS x402_payment_receipts (
-  id                TEXT PRIMARY KEY,            -- x402_xxx
+  id                TEXT PRIMARY KEY,
   merchant_id       TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
   resource_path     TEXT NOT NULL,
   chain             chain_id NOT NULL,

@@ -1,6 +1,6 @@
 import { ImageResponse } from "next/og";
 
-export const alt = "Zerohold — Non-custodial stablecoin payment infrastructure";
+export const alt = "Zerohold — Non-Custodial Dual-Rail Web3 Payment Routing Infrastructure";
 export const size = { width: 1200, height: 630 };
 export const contentType = "image/png";
 
@@ -19,28 +19,28 @@ export default function OpengraphImage() {
           flexDirection: "column",
           justifyContent: "space-between",
           padding: "72px 80px",
-          background: "linear-gradient(135deg, #F6F9FC 0%, #E8EBFF 55%, #D9F4FF 100%)",
-          color: "#0A2540",
+          background: "linear-gradient(135deg, #F8FAFC 0%, #ECFDF5 55%, #ECFEFF 100%)",
+          color: "#0A0F1C",
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
           <svg width="64" height="64" viewBox="0 0 48 48">
-            <path d={MARK} fill="#0A2540" fillRule="evenodd" />
+            <path d={MARK} fill="#0A0F1C" fillRule="evenodd" />
           </svg>
           <div style={{ fontSize: 44, fontWeight: 600, letterSpacing: -1 }}>Zerohold</div>
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-          <div style={{ fontSize: 76, lineHeight: 1.05, letterSpacing: -2.5, fontWeight: 500 }}>
-            Stablecoin payments,
+          <div style={{ fontSize: 72, lineHeight: 1.05, letterSpacing: -2.4, fontWeight: 500 }}>
+            Dual-rail Web3 routing,
           </div>
-          <div style={{ fontSize: 76, lineHeight: 1.05, letterSpacing: -2.5, fontWeight: 500, color: "#635BFF" }}>
+          <div style={{ fontSize: 72, lineHeight: 1.05, letterSpacing: -2.4, fontWeight: 500, color: "#059669" }}>
             without custody.
           </div>
-          <div style={{ fontSize: 28, color: "#425466", marginTop: 12 }}>
-            Funds settle straight to your wallet · 0.40% routing · Stripe-compatible API
+          <div style={{ fontSize: 27, color: "#334155", marginTop: 12 }}>
+            100% direct Payer → Merchant settlement · SAAS_DIRECT 0 bps · Native zh_ SDK
           </div>
         </div>
-        <div style={{ display: "flex", fontSize: 22, color: "#697386" }}>zeroholdpay.com · Operated by Mosiken LLC</div>
+        <div style={{ display: "flex", fontSize: 22, color: "#64748B" }}>zeroholdpay.com · Operated by Mosiken LLC</div>
       </div>
     ),
     size,

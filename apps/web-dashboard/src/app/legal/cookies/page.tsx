@@ -43,19 +43,13 @@ export default function CookiesPage() {
         </thead>
         <tbody>
           <tr>
-            <td><code>zerohold_merchant_id</code></td>
-            <td>Local storage · strictly necessary</td>
-            <td>Remembers which merchant account the console is showing.</td>
-            <td>Until you switch accounts or clear site data</td>
-          </tr>
-          <tr>
-            <td><code>zerohold_secret_key</code></td>
-            <td>Local storage · strictly necessary</td>
+            <td><code>zerohold_session</code></td>
+            <td>HTTP cookie · <code>HttpOnly; SameSite=Lax</code> · strictly necessary</td>
             <td>
-              Keeps your API secret key on your own device so the console can authenticate your requests. It is never sent
-              to any third party.
+              Authenticates your active merchant console session via a SHA-256 hashed server-side token without exposing
+              API secret keys to browser scripts or <code>localStorage</code>.
             </td>
-            <td>Until you switch accounts or clear site data</td>
+            <td>24 hours (or until you sign out)</td>
           </tr>
           <tr>
             <td><code>zerohold_cookie_notice</code></td>
@@ -66,8 +60,9 @@ export default function CookiesPage() {
         </tbody>
       </table>
       <p>
-        We do not currently set any HTTP cookies. Our hosting provider may process technical data such as your IP address
-        to deliver and protect the site, as described in our <Link href="/legal/privacy">Privacy Policy</Link>.
+        We never store raw API secret keys (<code>zh_mk_live_...</code>) in browser cookies or local storage. Our hosting
+        provider may process technical data such as your IP address to deliver and protect the site, as described in our{" "}
+        <Link href="/legal/privacy">Privacy Policy</Link>.
       </p>
 
       <h2 id="not-used">3. What we don&apos;t use</h2>

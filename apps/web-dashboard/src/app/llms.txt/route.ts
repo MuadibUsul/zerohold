@@ -14,21 +14,22 @@ ${SITE.name} is operated by ${SITE.operator.legalName} (${SITE.operator.jurisdic
 
 ## Key facts
 
-- Custody: none. Payments are split atomically on-chain; the merchant's share goes directly to the merchant's wallet. The router contract keeps a zero balance and no private keys are stored.
-- Pricing: no setup or monthly fee; 0.40% routing fee per successful payment; contract-enforced maximum of 2.00%. Network gas fees are separate.
-- Assets & networks: USDC and USDT on Base, Arbitrum One, Polygon, BNB Chain; Solana via Solana Pay.
-- Payment methods: wallet checkout with one-click EIP-2612 permit; direct exchange transfers (e.g. Binance, OKX) matched by a unique 4-decimal amount fingerprint.
-- Developer experience: Stripe-compatible REST API and Node SDK, HMAC-SHA256 signed webhooks (t=…,v1=…), hosted checkout, sandbox keys in about 60 seconds.
-- AI agents: HTTP 402 (x402) micropayment middleware for paid APIs.
-- Compliance tooling: fail-closed live sanctions screening across all rails — Chainalysis on-chain sanctions oracles for EVM addresses (0x3A91…739B on Base, 0x40C5…C8fb on Arbitrum/Ethereum/Polygon/BNB) and OFAC SDN lists for Solana, immutable screening audit logs, COMPLIANCE_HOLD quarantine for flagged passive transfers, and TOTP 2FA required to change payout wallets. Sanctions screening checks designated lists only and is not full KYT forensics.
-- Not a bank, custodian or money transmitter; merchants are the seller of record and handle refunds (no chargebacks).
+- Custody: none. Payments transfer directly on-chain from the payer's wallet to the merchant's bound wallet. Immutable router contracts hold zero balance and contain zero admin or proxy privileges; no private keys are stored.
+- Fee Routing Modes: default SAAS_DIRECT mode charges 0.00% (0 bps) on-chain fee (100% direct Payer -> Merchant with zero protocol treasury address in the transaction), monetized off-chain via flat SaaS billing. Optional PROTOCOL_SPLIT mode is hard-capped at 1.00% (100 bps) in contract bytecode.
+- Assets & networks: whitelisted USDC and USDT on Base, Arbitrum One, Polygon PoS, and BNB Chain; Solana via native SPL transfers.
+- Payment methods: wallet checkout with one-click EIP-2612 permit; direct exchange transfers (Binance, OKX) matched by concurrency-safe 4-decimal amount fingerprints.
+- Subscriptions: permissionless open-keeper EIP-712 SubscriptionMandate execution with direct on-chain subscriber revokeMandate() and cancelAllMandates().
+- Developer experience: ergonomic REST API and Node SDK (@zerohold/sdk) with native zh_ resource prefixes (zh_cs_, zh_mk_, zh_whsec_), HMAC-SHA256 signed webhooks, and Instant Cryptographic Self-Serve Onboarding with mandatory Terms & Prohibited Use attestation.
+- AI agents: HTTP 402 (x402) micropayment middleware enforcing HTTP 451 geo-fencing, X-Zerohold-Terms-Accept: v1, and pre-proof payer screening.
+- Compliance tooling: HTTP 451 Geo-IP boundary, pluggable OFAC SDN + Chainalysis on-chain oracle + KYT risk screening, COMPLIANCE_QUARANTINED status with automatic webhook suppression, and RFC 6238 TOTP 2FA wallet tamper locks.
+- Not a bank, custodian, or money transmitter; merchants are the seller of record and handle refunds directly from their own wallet.
 
 ## Pages
 
-- [Home](${u}/): product overview, networks, API examples and FAQ
+- [Home](${u}/): architecture overview, networks, API examples, and FAQ
 - [Terms of Service](${u}/legal/terms)
 - [Privacy Policy](${u}/legal/privacy)
-- [Cookie Policy](${u}/legal/cookies): no advertising or analytics cookies
+- [Cookie Policy](${u}/legal/cookies): strictly necessary session storage only
 - [Acceptable Use Policy](${u}/legal/acceptable-use): prohibited businesses and activities
 
 ## FAQ

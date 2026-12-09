@@ -3,13 +3,13 @@
 import { useEffect, useRef } from "react";
 
 interface SlabKeyframe {
-  x: number; // fraction of viewport width (0..1)
-  y: number; // fraction of viewport height (0..1)
-  w: number; // width in px at 1440px ref
-  h: number; // depth in px at 1440px ref
-  r: number; // corner radius
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  r: number;
   thickness: number;
-  angle: number; // isometric rotation in radians
+  angle: number;
   material: "glass" | "knurled";
   opacity: number;
 }
@@ -46,10 +46,10 @@ function drawRoundedRectPath(
 }
 
 /**
- * Full-viewport fixed backdrop matching https://www.lead.bank/:
- * 1) Guaranteed CSS left-white to right-periwinkle atmospheric sweep (never black!)
- * 2) 60fps Retina 2D Canvas rendering scroll-scrubbed 3D extruded frosted-glass &
- *    micro-knurled metallic squircle slabs with warm champagne-peach rim highlights.
+ * Precision Minimalist Fintech full-viewport fixed backdrop:
+ * 1) Crisp architectural alabaster-to-emerald/cyan light sweep (.zh-atmosphere-bg)
+ * 2) 60fps Retina 2D Canvas rendering scroll-scrubbed 3D extruded frosted quartz &
+ *    micro-knurled titanium squircle slabs with Emerald (#10B981) & Electric Cyan (#06B6D4) specular rims.
  */
 export function LeadWebGLBackdrop() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -61,18 +61,17 @@ export function LeadWebGLBackdrop() {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    // Pre-build a crisp micro-knurled metallic dot pattern tile (matching lead.bank's textured silver slabs)
     const patternCanvas = document.createElement("canvas");
     patternCanvas.width = 10;
     patternCanvas.height = 10;
     const pCtx = patternCanvas.getContext("2d");
     if (pCtx) {
-      pCtx.fillStyle = "rgba(255, 255, 255, 0.34)";
+      pCtx.fillStyle = "rgba(255, 255, 255, 0.36)";
       pCtx.beginPath();
       pCtx.arc(2.5, 2.5, 1.05, 0, Math.PI * 2);
       pCtx.arc(7.5, 7.5, 1.05, 0, Math.PI * 2);
       pCtx.fill();
-      pCtx.fillStyle = "rgba(99, 91, 255, 0.14)";
+      pCtx.fillStyle = "rgba(16, 185, 129, 0.16)";
       pCtx.beginPath();
       pCtx.arc(2.5, 7.5, 0.85, 0, Math.PI * 2);
       pCtx.arc(7.5, 2.5, 0.85, 0, Math.PI * 2);
@@ -90,8 +89,6 @@ export function LeadWebGLBackdrop() {
     const onScroll = () => {
       const maxS = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
       targetScroll = Math.min(1, Math.max(0, window.scrollY / maxS));
-      // Sculptures stay alive through the whole scroll story; below the hero they recede slightly
-      // (never vanish) and a very light veil keeps body copy readable.
       const vh = Math.max(1, window.innerHeight);
       const heroFade = Math.min(1, Math.max(0, (window.scrollY - vh * 0.35) / (vh * 0.8)));
       canvas.style.opacity = String(1 - heroFade * 0.35);
@@ -116,17 +113,14 @@ export function LeadWebGLBackdrop() {
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("mousemove", onMove, { passive: true });
 
-    // 4 Scroll-Scrubbed 3D Keyframe Scenes (5 slabs per scene, bottom-to-top painter's order):
-    // Scene A (Hero): Cascading diagonal silver ribbons + luminous milky-white frosted glass squircle puck
     const sceneHero: SlabKeyframe[] = [
       { x: 0.84, y: 0.72, w: 540, h: 185, r: 92, thickness: 28, angle: -0.54, material: "knurled", opacity: 0.96 },
-      { x: 0.65, y: 0.49, w: 300, h: 170, r: 68, thickness: 18, angle: -0.48, material: "glass", opacity: 0.72 },
+      { x: 0.65, y: 0.49, w: 300, h: 170, r: 68, thickness: 18, angle: -0.48, material: "glass", opacity: 0.74 },
       { x: 0.93, y: 0.43, w: 360, h: 190, r: 78, thickness: 32, angle: -0.54, material: "knurled", opacity: 0.95 },
       { x: 0.69, y: 0.46, w: 196, h: 196, r: 78, thickness: 34, angle: -0.42, material: "glass", opacity: 0.98 },
       { x: 0.92, y: 0.14, w: 265, h: 195, r: 78, thickness: 26, angle: -0.52, material: "knurled", opacity: 0.93 },
     ];
 
-    // Scene B (Flex Platform): 5-layer vertically stacked translucent isometric squircle tower on right
     const sceneStack: SlabKeyframe[] = [
       { x: 0.82, y: 0.68, w: 410, h: 225, r: 88, thickness: 22, angle: -0.52, material: "glass", opacity: 0.75 },
       { x: 0.82, y: 0.59, w: 410, h: 225, r: 88, thickness: 22, angle: -0.52, material: "knurled", opacity: 0.82 },
@@ -135,7 +129,6 @@ export function LeadWebGLBackdrop() {
       { x: 0.82, y: 0.32, w: 410, h: 225, r: 88, thickness: 24, angle: -0.52, material: "glass", opacity: 0.94 },
     ];
 
-    // Scene C (Products Pill Accordion): Paired horizontal frosted capsules with warm champagne rims
     const sceneCapsules: SlabKeyframe[] = [
       { x: 0.64, y: 0.34, w: 255, h: 98, r: 49, thickness: 18, angle: 0.0, material: "glass", opacity: 0.82 },
       { x: 0.87, y: 0.34, w: 255, h: 98, r: 49, thickness: 18, angle: 0.0, material: "knurled", opacity: 0.84 },
@@ -144,7 +137,6 @@ export function LeadWebGLBackdrop() {
       { x: 0.91, y: 0.69, w: 120, h: 102, r: 46, thickness: 18, angle: 0.0, material: "glass", opacity: 0.82 },
     ];
 
-    // Scene D (Get Started cURL API): Soft diffused stacked cylinder silhouette near center-left
     const sceneCylinder: SlabKeyframe[] = [
       { x: 0.44, y: 0.62, w: 205, h: 150, r: 75, thickness: 18, angle: -0.15, material: "glass", opacity: 0.22 },
       { x: 0.44, y: 0.53, w: 205, h: 150, r: 75, thickness: 18, angle: -0.15, material: "glass", opacity: 0.24 },
@@ -165,19 +157,19 @@ export function LeadWebGLBackdrop() {
       ctx!.save();
       ctx!.globalAlpha = s.opacity;
 
-      // 1. Soft diffused Stripe-Blurple & Slate-Navy cast shadow underneath
+      // 1. Diffused Obsidian-Slate architectural shadow
       ctx!.save();
       ctx!.translate(cx - 10, cy + thick + 18);
       ctx!.rotate(s.angle);
       ctx!.scale(1, 0.76);
       drawRoundedRectPath(ctx!, -w * 0.5, -h * 0.5, w, h, r);
-      ctx!.fillStyle = "rgba(50, 50, 93, 0.12)";
-      ctx!.shadowColor = "rgba(50, 50, 93, 0.20)";
-      ctx!.shadowBlur = 42;
+      ctx!.fillStyle = "rgba(10, 15, 28, 0.10)";
+      ctx!.shadowColor = "rgba(10, 15, 28, 0.16)";
+      ctx!.shadowBlur = 40;
       ctx!.fill();
       ctx!.restore();
 
-      // 2. Extruded 3D side bevel layers (bottom -> top) in Stripe Blurple-Cyan-Coral tones
+      // 2. Extruded 3D side bevel layers in Emerald, Cyan & Brushed Titanium tones
       const layers = 7;
       for (let l = layers; l >= 1; l--) {
         const dy = (l / layers) * thick;
@@ -189,13 +181,13 @@ export function LeadWebGLBackdrop() {
 
         const sideGrad = ctx!.createLinearGradient(-w * 0.5, -h * 0.5, w * 0.5, h * 0.5);
         if (s.material === "glass") {
-          sideGrad.addColorStop(0, "rgba(255, 232, 224, 0.90)"); // Stripe coral-blush left bevel
-          sideGrad.addColorStop(0.45, "rgba(224, 246, 255, 0.78)"); // Stripe cyan mist
-          sideGrad.addColorStop(1, "rgba(165, 160, 255, 0.62)"); // Stripe soft blurple
+          sideGrad.addColorStop(0, "rgba(220, 252, 231, 0.88)");
+          sideGrad.addColorStop(0.5, "rgba(207, 250, 254, 0.78)");
+          sideGrad.addColorStop(1, "rgba(148, 163, 184, 0.58)");
         } else {
-          sideGrad.addColorStop(0, "#FFD8CC"); // Sherbet coral rim
-          sideGrad.addColorStop(0.4, "#C5C0FF"); // Soft blurple
-          sideGrad.addColorStop(1, "#8C85FF"); // Rich blurple shadow edge
+          sideGrad.addColorStop(0, "#A7F3D0");
+          sideGrad.addColorStop(0.45, "#A5F3FC");
+          sideGrad.addColorStop(1, "#64748B");
         }
         ctx!.fillStyle = sideGrad;
         ctx!.fill();
@@ -210,7 +202,6 @@ export function LeadWebGLBackdrop() {
       drawRoundedRectPath(ctx!, -w * 0.5, -h * 0.5, w, h, r);
 
       if (s.material === "glass") {
-        // Luminous milky-white translucent frosted quartz glass puck
         const topGrad = ctx!.createRadialGradient(
           -w * 0.16,
           -h * 0.18,
@@ -220,16 +211,15 @@ export function LeadWebGLBackdrop() {
           w * 0.68,
         );
         topGrad.addColorStop(0, "rgba(255, 255, 255, 0.98)");
-        topGrad.addColorStop(0.55, "rgba(245, 248, 255, 0.88)");
-        topGrad.addColorStop(1, "rgba(224, 231, 255, 0.74)");
+        topGrad.addColorStop(0.55, "rgba(241, 248, 246, 0.90)");
+        topGrad.addColorStop(1, "rgba(226, 232, 240, 0.76)");
         ctx!.fillStyle = topGrad;
         ctx!.fill();
       } else {
-        // Brushed Stripe Blurple-Lavender-Cyan satin plate + micro-knurled mesh
         const metalGrad = ctx!.createLinearGradient(-w * 0.5, -h * 0.5, w * 0.5, h * 0.5);
-        metalGrad.addColorStop(0, "#ECEBFF");
-        metalGrad.addColorStop(0.48, "#CFCBFF");
-        metalGrad.addColorStop(1, "#B8DCFF");
+        metalGrad.addColorStop(0, "#F1F5F9");
+        metalGrad.addColorStop(0.48, "#CBD5E1");
+        metalGrad.addColorStop(1, "#BAE6FD");
         ctx!.fillStyle = metalGrad;
         ctx!.fill();
 
@@ -243,14 +233,14 @@ export function LeadWebGLBackdrop() {
         }
       }
 
-      // 4. Stripe Iridescent Cyan, White & Sherbet-Coral Specular Rim Highlight!
+      // 4. Precision Emerald & Electric Cyan Specular Rim Highlight
       const rimGrad = ctx!.createLinearGradient(-w * 0.5, -h * 0.4, w * 0.5, h * 0.5);
       rimGrad.addColorStop(0, "#FFFFFF");
-      rimGrad.addColorStop(0.32, "#FFC9B8"); // Stripe sherbet coral rim
-      rimGrad.addColorStop(0.68, "#B8F3FF"); // Stripe cyan rim
-      rimGrad.addColorStop(1, "rgba(255, 255, 255, 0.8)");
+      rimGrad.addColorStop(0.35, "#6EE7B7");
+      rimGrad.addColorStop(0.7, "#67E8F9");
+      rimGrad.addColorStop(1, "rgba(255, 255, 255, 0.85)");
       ctx!.strokeStyle = rimGrad;
-      ctx!.lineWidth = 2.3;
+      ctx!.lineWidth = 2.2;
       ctx!.stroke();
 
       ctx!.restore();
@@ -270,7 +260,6 @@ export function LeadWebGLBackdrop() {
 
       ctx.clearRect(0, 0, vw, vh);
 
-      // Blend smoothly across the 4 scroll keyframes
       const sc = smoothScroll;
       const tAB = smoothstep(0.06, 0.26, sc);
       const tBC = smoothstep(0.32, 0.50, sc);
@@ -282,7 +271,6 @@ export function LeadWebGLBackdrop() {
         const c = sceneCapsules[i]!;
         const d = sceneCylinder[i]!;
 
-        // Progressive interpolation A -> B -> C -> D
         const ab: SlabKeyframe = {
           x: lerp(a.x, b.x, tAB),
           y: lerp(a.y, b.y, tAB),
@@ -320,14 +308,13 @@ export function LeadWebGLBackdrop() {
         drawExtrudedSlab(finalSlab, vw, vh, scaleFactor, t, i);
       }
 
-      // Warm champagne & pure-white sparkling micro-bokeh particles on right side
       for (let p = 0; p < 9; p++) {
         const px = vw * (0.52 + 0.44 * ((Math.sin(p * 73.1) + 1) * 0.5));
         const py = ((vh * ((p * 0.137 + t * (0.018 + (p % 3) * 0.005)) % 1)) + vh) % vh;
         const rad = 1.6 + (p % 3) * 1.1;
         const glow = ctx.createRadialGradient(px, py, 0, px, py, rad * 4);
-        glow.addColorStop(0, "rgba(255, 246, 232, 0.85)");
-        glow.addColorStop(1, "rgba(255, 246, 232, 0)");
+        glow.addColorStop(0, "rgba(209, 250, 229, 0.85)");
+        glow.addColorStop(1, "rgba(209, 250, 229, 0)");
         ctx.fillStyle = glow;
         ctx.beginPath();
         ctx.arc(px, py, rad * 4, 0, Math.PI * 2);
@@ -348,7 +335,7 @@ export function LeadWebGLBackdrop() {
   }, []);
 
   return (
-    <div className="fixed inset-0 w-screen h-screen z-0 pointer-events-none overflow-hidden lead-atmosphere-bg">
+    <div className="fixed inset-0 w-screen h-screen z-0 pointer-events-none overflow-hidden zh-atmosphere-bg">
       <canvas ref={canvasRef} className="w-full h-full block" aria-hidden="true" />
       <div ref={veilRef} className="absolute inset-0 bg-white" style={{ opacity: 0 }} aria-hidden="true" />
     </div>

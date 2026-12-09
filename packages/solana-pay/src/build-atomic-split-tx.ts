@@ -17,6 +17,8 @@ export const SOLANA_MAINNET_USDT_MINT = new PublicKey(
   "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
 );
 
+export const MAX_SOLANA_PROTOCOL_FEE_BPS = 100n; // 1.00% hard ceiling
+
 /**
  * Generates an ephemeral read-only Reference Pubkey per order and immediately discards the secret key.
  * Enables O(1) lookup via connection.getSignaturesForAddress(referencePubkey) with zero custom Rust contract.
@@ -25,12 +27,20 @@ export function generateSolanaReferencePubkey(): PublicKey {
   return Keypair.generate().publicKey;
 }
 
+/**
+ * Builds a non-custodial Solana SPL VersionedTransaction:
+ * - In SAAS_DIRECT mode (`feeRawAmount === 0n`), builds a 1-Leg Direct Atomic Transfer
+ *   (`Buyer ATA -> Merchant ATA` + read-only `referencePubkey`) with zero protocol treasury
+ *   address appearing anywhere in the transaction message.
+ * - In PROTOCOL_SPLIT mode (`feeRawAmount > 0n`, capped at 100 bps / 1.00%), appends the
+ *   second SPL TransferChecked leg to `platformFeeWallet`.
+ */
 export async function buildSolanaAtomicSplitTransaction(input: {
   connection?: Pick<Connection, "getLatestBlockhash">;
   recentBlockhash?: string;
   buyer: PublicKey;
   merchantWallet: PublicKey;
-  platformFeeWallet: PublicKey;
+  platformFeeWallet?: PublicKey;
   mint: PublicKey;
   decimals: number;
   totalRawAmount: bigint;
@@ -39,17 +49,16 @@ export async function buildSolanaAtomicSplitTransaction(input: {
 }): Promise<VersionedTransaction> {
   const merchantAmount = input.totalRawAmount - input.feeRawAmount;
   if (merchantAmount <= 0n || input.feeRawAmount < 0n) {
-    throw new Error("Invalid split amounts");
+    throw new Error("Invalid transfer amounts");
   }
-  if (input.feeRawAmount * 10_000n > input.totalRawAmount * 200n) {
-    throw new Error("Fee exceeds protocol hard cap of 200 bps (2.00%)");
+  if (input.feeRawAmount * 10_000n > input.totalRawAmount * MAX_SOLANA_PROTOCOL_FEE_BPS) {
+    throw new Error("Fee exceeds protocol hard cap of 100 bps (1.00%)");
   }
 
   const buyerAta = getAssociatedTokenAddressSync(input.mint, input.buyer, true);
   const merchantAta = getAssociatedTokenAddressSync(input.mint, input.merchantWallet, true);
-  const feeAta = getAssociatedTokenAddressSync(input.mint, input.platformFeeWallet, true);
 
-  // Instruction 1: Transfer net amount to merchant ATA and mount referencePubkey for O(1) indexing
+  // Leg 1: Transfer net amount (100% in SAAS_DIRECT mode) directly to merchant ATA + O(1) referencePubkey
   const payMerchantIx = createTransferCheckedInstruction(
     buyerAta,
     input.mint,
@@ -66,8 +75,12 @@ export async function buildSolanaAtomicSplitTransaction(input: {
 
   const instructions = [payMerchantIx];
 
-  // Instruction 2: Atomic split of routing fee to platform cold wallet ATA in the exact same transaction
+  // Leg 2 (PROTOCOL_SPLIT only): Atomic split of routing fee to committed fee wallet ATA
   if (input.feeRawAmount > 0n) {
+    if (!input.platformFeeWallet) {
+      throw new Error("platformFeeWallet is required when feeRawAmount > 0");
+    }
+    const feeAta = getAssociatedTokenAddressSync(input.mint, input.platformFeeWallet, true);
     instructions.push(
       createTransferCheckedInstruction(
         buyerAta,
@@ -106,6 +119,8 @@ export interface VerifiedSolanaReferencePayment {
   merchantReceivedRaw: bigint;
   platformFeeReceivedRaw: bigint;
   totalPaidRaw: bigint;
+  /** True only when merchant net leg (and platform fee leg if expectedFeeRaw > 0) meet expected amounts. */
+  fullSplitSatisfied: boolean;
 }
 
 /**
@@ -117,58 +132,90 @@ export async function findFinalizedSolanaReferencePayment(input: {
   referencePubkey: PublicKey;
   expectedMint: PublicKey;
   expectedMerchantWallet: PublicKey;
-  expectedPlatformFeeWallet: PublicKey;
+  expectedPlatformFeeWallet?: PublicKey;
+  expectedTotalRaw?: bigint;
+  expectedFeeRaw?: bigint;
 }): Promise<VerifiedSolanaReferencePayment | null> {
   const sigs = await input.connection.getSignaturesForAddress(
     input.referencePubkey,
-    { limit: 5 },
+    { limit: 25 },
     "finalized",
   );
 
-  const validSig = sigs.find((s) => s.err === null);
-  if (!validSig) return null;
-
-  const tx = await input.connection.getTransaction(validSig.signature, {
-    commitment: "finalized",
-    maxSupportedTransactionVersion: 0,
-  });
-  if (!tx || !tx.meta || tx.meta.err !== null) return null;
+  const nonErrorSigs = sigs.filter((s) => s.err === null);
+  if (nonErrorSigs.length === 0) return null;
 
   const mintBase58 = input.expectedMint.toBase58();
   const merchantBase58 = input.expectedMerchantWallet.toBase58();
-  const feeBase58 = input.expectedPlatformFeeWallet.toBase58();
+  const feeBase58 = input.expectedPlatformFeeWallet?.toBase58() ?? null;
 
-  const sumOwnerBalance = (
-    balances: NonNullable<typeof tx.meta.postTokenBalances>,
-    owner: string,
-  ): bigint => {
-    let acc = 0n;
-    for (const b of balances) {
-      if (b.mint === mintBase58 && b.owner === owner) {
-        acc += BigInt(b.uiTokenAmount.amount);
+  const expectedFee = input.expectedFeeRaw ?? 0n;
+  const expectedMerchantNet =
+    input.expectedTotalRaw !== undefined
+      ? input.expectedTotalRaw - expectedFee
+      : 1n;
+  const dustFloor =
+    input.expectedTotalRaw !== undefined && expectedMerchantNet > 20n
+      ? expectedMerchantNet / 20n
+      : 1n;
+
+  let bestPartial: VerifiedSolanaReferencePayment | null = null;
+
+  for (const sigInfo of nonErrorSigs) {
+    const tx = await input.connection.getTransaction(sigInfo.signature, {
+      commitment: "finalized",
+      maxSupportedTransactionVersion: 0,
+    });
+    if (!tx || !tx.meta || tx.meta.err !== null) continue;
+
+    const sumOwnerBalance = (
+      balances: NonNullable<typeof tx.meta.postTokenBalances>,
+      owner: string,
+    ): bigint => {
+      let acc = 0n;
+      for (const b of balances) {
+        if (b.mint === mintBase58 && b.owner === owner) {
+          acc += BigInt(b.uiTokenAmount.amount);
+        }
       }
+      return acc;
+    };
+
+    const pre = tx.meta.preTokenBalances ?? [];
+    const post = tx.meta.postTokenBalances ?? [];
+
+    const merchantDelta =
+      sumOwnerBalance(post, merchantBase58) - sumOwnerBalance(pre, merchantBase58);
+    const feeDelta =
+      feeBase58 !== null
+        ? sumOwnerBalance(post, feeBase58) - sumOwnerBalance(pre, feeBase58)
+        : 0n;
+
+    if (merchantDelta < dustFloor) continue;
+
+    const staticKeys = tx.transaction.message.getAccountKeys().staticAccountKeys;
+    const payerAddress = staticKeys[0]?.toBase58() ?? "solana_unknown_payer";
+    const safeFee = feeDelta > 0n ? feeDelta : 0n;
+    const fullSplitSatisfied =
+      merchantDelta >= expectedMerchantNet && safeFee >= expectedFee;
+
+    const candidate: VerifiedSolanaReferencePayment = {
+      signature: sigInfo.signature,
+      slot: tx.slot,
+      payerAddress,
+      merchantReceivedRaw: merchantDelta,
+      platformFeeReceivedRaw: safeFee,
+      totalPaidRaw: merchantDelta + safeFee,
+      fullSplitSatisfied,
+    };
+
+    if (fullSplitSatisfied) {
+      return candidate;
     }
-    return acc;
-  };
+    if (!bestPartial || candidate.totalPaidRaw > bestPartial.totalPaidRaw) {
+      bestPartial = candidate;
+    }
+  }
 
-  const pre = tx.meta.preTokenBalances ?? [];
-  const post = tx.meta.postTokenBalances ?? [];
-
-  const merchantDelta =
-    sumOwnerBalance(post, merchantBase58) - sumOwnerBalance(pre, merchantBase58);
-  const feeDelta = sumOwnerBalance(post, feeBase58) - sumOwnerBalance(pre, feeBase58);
-
-  if (merchantDelta <= 0n) return null;
-
-  const staticKeys = tx.transaction.message.getAccountKeys().staticAccountKeys;
-  const payerAddress = staticKeys[0]?.toBase58() ?? "solana_unknown_payer";
-
-  return {
-    signature: validSig.signature,
-    slot: tx.slot,
-    payerAddress,
-    merchantReceivedRaw: merchantDelta,
-    platformFeeReceivedRaw: feeDelta > 0n ? feeDelta : 0n,
-    totalPaidRaw: merchantDelta + (feeDelta > 0n ? feeDelta : 0n),
-  };
+  return bestPartial;
 }

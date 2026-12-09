@@ -35,7 +35,7 @@ export const metadata: Metadata = {
 };
 
 export const viewport: Viewport = {
-  themeColor: "#F6F9FC",
+  themeColor: "#F8FAFC",
 };
 
 const jsonLd = {
@@ -79,16 +79,17 @@ const jsonLd = {
         "@type": "Offer",
         price: "0",
         priceCurrency: "USD",
-        description: "No setup or monthly fee. 0.40% routing fee per successful payment, hard-capped at 2.00% by the router contract.",
+        description:
+          "Default SAAS_DIRECT mode carries 0.00% on-chain routing fee (100% direct Payer -> Merchant). Optional PROTOCOL_SPLIT mode is hard-capped at 1.00% in immutable contract bytecode.",
       },
       featureList: [
-        "Non-custodial atomic on-chain fee split",
-        "Stripe-compatible REST API and Node SDK",
-        "HMAC-SHA256 signed webhooks",
-        "Hosted checkout with EIP-2612 permit",
+        "Non-custodial dual-rail Web3 payment routing",
+        "Ergonomic REST API and Node SDK with native zh_ resource prefixes",
+        "HMAC-SHA256 signed webhooks with quarantine suppression",
+        "Hosted checkout with EIP-2612 permit and 4-decimal exchange fingerprints",
+        "Permissionless open-keeper recurring subscription mandates",
         "HTTP 402 (x402) micropayments for AI agents",
-        "OFAC sanctions screening",
-        "Base, Arbitrum, Polygon, BNB Chain and Solana",
+        "Pluggable OFAC SDN, on-chain oracle, KYT risk screening, and HTTP 451 geo-fencing",
       ],
     },
   ],
@@ -97,7 +98,7 @@ const jsonLd = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
-      <body className="min-h-screen bg-white text-stripe-ink antialiased selection:bg-stripe-blurple selection:text-white">
+      <body className="min-h-screen bg-white text-zh-obsidian antialiased selection:bg-zh-emerald selection:text-white">
         <script
           type="application/ld+json"
           // eslint-disable-next-line react/no-danger

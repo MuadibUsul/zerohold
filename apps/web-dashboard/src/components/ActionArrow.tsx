@@ -1,4 +1,4 @@
-export function StripeArrow({ className = "" }: { className?: string }) {
+export function ActionArrow({ className = "" }: { className?: string }) {
   return (
     <svg
       className={`inline-block ml-1.5 w-2.5 h-2.5 overflow-visible ${className}`}

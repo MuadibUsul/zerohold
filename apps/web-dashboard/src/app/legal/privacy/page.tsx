@@ -156,10 +156,10 @@ export default function PrivacyPage() {
 
       <h2 id="security">7. Security</h2>
       <p>
-        We use encryption in transit (TLS), hashing of API secrets, AES-256-GCM encryption of TOTP secrets, HMAC-signed
-        webhooks, access controls and audit logging. No system is perfectly secure; please protect your keys and devices.
-        Secret keys you choose to keep in your browser are stored in your browser&apos;s local storage on your device — see
-        our <Link href="/legal/cookies">Cookie Policy</Link>.
+        We use encryption in transit (TLS), SHA-256 hashing of API secrets and console session tokens, AES-256-GCM
+        encryption of TOTP and webhook secrets, HMAC-signed webhooks, access controls and audit logging. Console sessions
+        are maintained exclusively via short-lived <code>HttpOnly; SameSite=Lax</code> cookies rather than storing API
+        secret keys in browser local storage — see our <Link href="/legal/cookies">Cookie Policy</Link>.
       </p>
 
       <h2 id="transfers">8. International transfers</h2>

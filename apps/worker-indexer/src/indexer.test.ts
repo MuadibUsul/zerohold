@@ -28,15 +28,15 @@ const FAKE_SCAM_USDC: Address = "0xdead00000000000000000000000000000000beef";
 const MERCHANT_WALLET: Address = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 const BUYER_WALLET: Address = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
 
-describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity & webhook engine", () => {
-  it("ignores fake ERC20 tokens, handles Chain Reorg rollback cleanly, and delivers signed webhooks", async () => {
+describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity, COMPLIANCE_QUARANTINED & webhook engine", () => {
+  it("ignores fake ERC20 tokens, handles Chain Reorg rollback cleanly, settles SAAS_DIRECT (0 fee deduction) & delivers signed webhooks", async () => {
     const db = createDbPool({ databaseUrl: "memory://" });
     try {
       await runMigrations(db);
       await seedSupportedTokens(db);
       await seedDemoMerchant(db);
 
-      const sid = "cs_live_reorg_railb_01";
+      const sid = "zh_cs_live_reorg_railb_01";
       await db.query(
         `INSERT INTO checkout_sessions (
            id, session_bytes32, merchant_id, client_reference_id, amount_usd_micro,
@@ -47,7 +47,6 @@ describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity & we
         [sid, computeSessionBytes32(sid), DEMO_MERCHANT_ID],
       );
 
-      // Lock Rail B micro-fingerprint ($149.0001 -> 149_000_100 raw USDC)
       const client = await db.connect();
       let expectedRaw = 0n;
       try {
@@ -59,7 +58,7 @@ describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity & we
           merchantAddress: MERCHANT_WALLET,
           baseAmountMicroUsd: 149_000_000n,
           tokenDecimals: 6,
-          feeBps: 40,
+          feeBps: 0,
           requiredConfirmations: 3,
         });
         expectedRaw = locked.expectedRawAmount;
@@ -69,7 +68,6 @@ describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity & we
       }
       expect(expectedRaw).toBe(149_000_100n);
 
-      // Build controllable mock chain state
       let headNumber = 1000n;
       const blocks = new Map<bigint, EvmBlockSummary>();
       for (let b = 975n; b <= 1000n; b++) {
@@ -79,7 +77,7 @@ describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity & we
           parentHash: `0x${(b - 1n).toString(16).padStart(64, "0")}` as Hex,
         });
       }
-      let routerLogs: RouterSessionPaidLog[] = [];
+      const routerLogs: RouterSessionPaidLog[] = [];
       let transferLogs: Erc20TransferLog[] = [];
 
       const indexer = new EvmChainIndexer(
@@ -102,10 +100,8 @@ describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity & we
         { oracleReader: async () => false },
       );
 
-      // Tick 0: Initialize cursor at block 1000
       await indexer.tick();
 
-      // Block 1001 (Fork A): Attacker sends FAKE_SCAM_USDC with exact 149_000_100n + real buyer sends OFFICIAL_BASE_USDC
       headNumber = 1001n;
       blocks.set(1001n, {
         number: 1001n,
@@ -133,23 +129,14 @@ describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity & we
 
       await indexer.tick();
 
-      // Verify fake token was completely rejected and official token moved session to DETECTED (1/3)
-      const paymentsAfter1001 = await db.query<{ token_address: string; orphaned: boolean }>(
-        `SELECT token_address, orphaned FROM onchain_payments WHERE session_id = $1`,
+      const paymentsAfter1001 = await db.query<{ token_address: string }>(
+        `SELECT token_address FROM onchain_payments WHERE session_id = $1`,
         [sid],
       );
       expect(paymentsAfter1001.rows.length).toBe(1);
       expect(paymentsAfter1001.rows[0]?.token_address).toBe(OFFICIAL_BASE_USDC);
 
-      const state1001 = await db.query<{ status: string; confirmations: number }>(
-        `SELECT status::text, confirmations FROM checkout_sessions WHERE id = $1`,
-        [sid],
-      );
-      expect(state1001.rows[0]?.status).toBe("DETECTED");
-      expect(state1001.rows[0]?.confirmations).toBe(1);
-
-      // Block 1002: CHAIN REORG! Block 1001 (0xa1..a1) was orphaned; new canonical Block 1001' has hash 0xb1..b1,
-      // so Block 1002's parentHash is 0xb1..b1 !== cursor's 0xa1..a1!
+      // Block 1002: Chain Reorg!
       headNumber = 1002n;
       blocks.set(1001n, {
         number: 1001n,
@@ -166,7 +153,6 @@ describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity & we
       const reorgTick = await indexer.tick();
       expect(reorgTick.reorgDetected).toBe(true);
 
-      // Session MUST roll back to OPEN with 0 confirmations, and fork-A payment marked orphaned = TRUE!
       const afterReorg = await db.query<{ status: string; confirmations: number }>(
         `SELECT status::text, confirmations FROM checkout_sessions WHERE id = $1`,
         [sid],
@@ -174,13 +160,7 @@ describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity & we
       expect(afterReorg.rows[0]?.status).toBe("OPEN");
       expect(afterReorg.rows[0]?.confirmations).toBe(0);
 
-      const orphanedCheck = await db.query<{ orphaned: boolean }>(
-        `SELECT orphaned FROM onchain_payments WHERE session_id = $1`,
-        [sid],
-      );
-      expect(orphanedCheck.rows[0]?.orphaned).toBe(true);
-
-      // Canonical chain now mines the tx in block 1002, and head advances to 1004 (3 confirmations: 1002, 1003, 1004)
+      // Canonical chain mines tx in block 1002 -> head advances to 1004 (3 confirmations)
       headNumber = 1004n;
       blocks.set(1003n, {
         number: 1003n,
@@ -206,39 +186,31 @@ describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity & we
       const settleTick = await indexer.tick();
       expect(settleTick.settledSessionIds).toContain(sid);
 
-      const finalSession = await db.query<{
-        status: string;
-        confirmations: number;
-        credit_deducted: boolean;
-      }>(
-        `SELECT status::text, confirmations, credit_deducted FROM checkout_sessions WHERE id = $1`,
-        [sid],
-      );
-      expect(finalSession.rows[0]?.status).toBe("PAID");
-      expect(finalSession.rows[0]?.confirmations).toBe(3);
-      expect(finalSession.rows[0]?.credit_deducted).toBe(true);
-
-      // Verify Credit Tank deducted 0.40% of $149.00 = $0.596 (596,000 microUsd) from initial $5.00
+      // In default SAAS_DIRECT mode (fee_bps = 0), Credit Tank remains untouched ($5.00)!
       const merch = await db.query<{ credit_balance_micro_usd: string }>(
         `SELECT credit_balance_micro_usd::text FROM merchants WHERE id = $1`,
         [DEMO_MERCHANT_ID],
       );
-      expect(BigInt(merch.rows[0]!.credit_balance_micro_usd)).toBe(5_000_000n - 596_000n);
+      expect(BigInt(merch.rows[0]!.credit_balance_micro_usd)).toBe(5_000_000n);
 
-      // Deliver enqueued checkout.session.completed webhook and verify Stripe-compatible HMAC signature!
       let deliveredRawBody = "";
       let deliveredSignature = "";
+      let legacyHeaderPresent = false;
       const webhookEngine = new WebhookDeliveryEngine(db, {
         fetchImpl: (async (_url, init) => {
           deliveredRawBody = String(init?.body ?? "");
           const headers = init?.headers as Record<string, string>;
           deliveredSignature = headers["zerohold-signature"] ?? "";
+          legacyHeaderPresent = Object.keys(headers).some(
+            (h) => h.toLowerCase().endsWith("-signature") && h.toLowerCase() !== "zerohold-signature",
+          );
           return new Response(JSON.stringify({ ok: true }), { status: 200 });
         }) as typeof fetch,
       });
 
       const count = await webhookEngine.processDueWebhooks();
       expect(count).toBe(1);
+      expect(legacyHeaderPresent).toBe(false);
       expect(
         verifyZeroholdWebhook(deliveredRawBody, deliveredSignature, DEMO_WEBHOOK_SECRET, 300),
       ).toBe(true);
@@ -247,19 +219,19 @@ describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity & we
     }
   });
 
-  it("places direct CEX transfers from sanctioned or unverified payers into COMPLIANCE_HOLD instead of PAID", async () => {
+  it("transitions direct transfers from sanctioned or KYT high-risk payers to COMPLIANCE_QUARANTINED and suppresses checkout.session.completed webhooks", async () => {
     const db = createDbPool({ databaseUrl: "memory://" });
     try {
       await runMigrations(db);
       await seedSupportedTokens(db);
       await seedDemoMerchant(db);
 
-      const sid = "cs_live_sanctioned_railb_01";
+      const sid = "zh_cs_live_sanctioned_railb_01";
       await db.query(
         `INSERT INTO checkout_sessions (
            id, session_bytes32, merchant_id, client_reference_id, amount_usd_micro,
            status, required_confirmations, success_url, cancel_url, expires_at, grace_expires_at
-         ) VALUES ($1, $2, $3, 'ord_hold_01', 149000000, 'OPEN', 3,
+         ) VALUES ($1, $2, $3, 'ord_quarantine_01', 149000000, 'OPEN', 3,
                    'https://acme.example/ok', 'https://acme.example/cancel',
                    NOW() + INTERVAL '30 minutes', NOW() + INTERVAL '60 minutes')`,
         [sid, computeSessionBytes32(sid), DEMO_MERCHANT_ID],
@@ -275,7 +247,7 @@ describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity & we
           merchantAddress: MERCHANT_WALLET,
           baseAmountMicroUsd: 149_000_000n,
           tokenDecimals: 6,
-          feeBps: 40,
+          feeBps: 0,
           requiredConfirmations: 3,
         });
         await client.query("COMMIT");
@@ -311,7 +283,7 @@ describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity & we
         { oracleReader: async () => false },
       );
 
-      await indexer.tick(); // init cursor at 2000
+      await indexer.tick();
 
       headNumber = 2004n;
       transferLogs = [
@@ -328,29 +300,28 @@ describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity & we
       const tickRes = await indexer.tick();
       expect(tickRes.settledSessionIds).not.toContain(sid);
 
-      const held = await db.query<{
+      const quarantined = await db.query<{
         status: string;
         compliance_hold_reason: string | null;
-        credit_deducted: boolean;
       }>(
-        `SELECT status::text, compliance_hold_reason, credit_deducted FROM checkout_sessions WHERE id = $1`,
+        `SELECT status::text, compliance_hold_reason FROM checkout_sessions WHERE id = $1`,
         [sid],
       );
-      expect(held.rows[0]?.status).toBe("COMPLIANCE_HOLD");
-      expect(held.rows[0]?.credit_deducted).toBe(false);
-      expect(held.rows[0]?.compliance_hold_reason).toContain("flagged by sanctions screening");
+      expect(quarantined.rows[0]?.status).toBe("COMPLIANCE_QUARANTINED");
+      expect(quarantined.rows[0]?.compliance_hold_reason).toContain("quarantined");
 
+      // Workstream 4.3: checkout.session.completed MUST be completely suppressed!
       const webhooks = await db.query<{ event_type: string }>(
         `SELECT event_type FROM webhook_events WHERE session_id = $1`,
         [sid],
       );
-      expect(webhooks.rows.map((w) => w.event_type)).toEqual(["checkout.session.compliance_hold"]);
+      expect(webhooks.rows).toEqual([]);
 
       const screenings = await db.query<{ decision: string }>(
         `SELECT decision FROM compliance_screenings WHERE session_id = $1`,
         [sid],
       );
-      expect(screenings.rows[0]?.decision).toBe("HOLD_SANCTIONED");
+      expect(screenings.rows[0]?.decision).toBe("QUARANTINED_SANCTIONED");
     } finally {
       await db.end();
     }

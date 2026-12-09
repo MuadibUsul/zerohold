@@ -3,9 +3,8 @@ import { computeSessionBytes32 } from "@zerohold/core-ledger";
 import { DEMO_MERCHANT_ID, type DbPoolLike } from "@zerohold/db";
 
 /**
- * Seeds realistic initial ledger activity for Acme Cloud if no sessions exist yet,
- * so the Stripe-inspired Dashboard immediately displays live telemetry, multi-chain splits,
- * and delivered webhook events out of the box.
+ * Seeds initial non-custodial ledger activity for the local Acme Cloud sandbox workspace
+ * using Zerohold-native `zh_cs_` identifiers and default `SAAS_DIRECT` (0% on-chain fee) routing.
  */
 export async function seedInitialDashboardTelemetry(db: DbPoolLike): Promise<void> {
   const countRes = await db.query<{ cnt: string }>(
@@ -16,7 +15,7 @@ export async function seedInitialDashboardTelemetry(db: DbPoolLike): Promise<voi
 
   const sampleOrders = [
     {
-      id: "cs_live_ap_scale_8821",
+      id: "zh_cs_test_ap_scale_8821",
       ref: "ap_org_scale_01",
       email: "cto@hyperion-labs.ai",
       desc: "Acme Cloud Scale Plan (Annual API Cluster)",
@@ -25,46 +24,46 @@ export async function seedInitialDashboardTelemetry(db: DbPoolLike): Promise<voi
       token: "USDC",
       rail: "ROUTER_CONTRACT",
       expectedRaw: "599000000",
-      feeRaw: "2396000",
+      feeRaw: "0",
       txHash: "0x94c8f1e2a7b3d501928374655647382910abcdef94c8f1e2a7b3d50192837465",
       payer: "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
       recipient: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
       hoursAgo: 46,
     },
     {
-      id: "cs_live_ap_pro_8822",
+      id: "zh_cs_test_ap_pro_8822",
       ref: "ap_ws_pro_19",
       email: "dev@mcp-tools.io",
-      desc: "Acme Cloud Pro Plan (Monthly)",
+      desc: "Acme Cloud Pro Plan (Solana 1-Leg Direct)",
       usdMicro: 149_000_000n,
       chain: "solana",
       token: "USDC",
       rail: "SOLANA_ATOMIC",
       expectedRaw: "149000000",
-      feeRaw: "596000",
+      feeRaw: "0",
       txHash: "5wHu1qwD7q8K9xLmN3pQrStUvWxYz123456789ABCDEFGHJKLMNPQRSTUVWXYZ",
       payer: "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
       recipient: "7dHbWXmci3dT8UFYWYZweBLXgycu7Y3iL6trKn1Y7ARj",
       hoursAgo: 28,
     },
     {
-      id: "cs_live_ap_pro_8823",
+      id: "zh_cs_test_ap_pro_8823",
       ref: "ap_ws_pro_42",
       email: "founder@synthflow.sh",
-      desc: "Acme Cloud Pro Plan (Binance Direct Withdrawal)",
+      desc: "Acme Cloud Pro Plan (Exchange Direct Withdrawal)",
       usdMicro: 149_000_000n,
       chain: "base",
       token: "USDC",
       rail: "DIRECT_TRANSFER",
       expectedRaw: "149000100",
-      feeRaw: "596000",
+      feeRaw: "0",
       txHash: "0x7b1d4e8f3a2c90123456789abcdef0123456789abcdef0123456789abcdef012",
       payer: "0x28c6c06298d514db089934071355e5743bf21d60",
       recipient: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
       hoursAgo: 12,
     },
     {
-      id: "cs_live_ap_scale_8824",
+      id: "zh_cs_test_ap_scale_8824",
       ref: "ap_org_scale_08",
       email: "infra@veridian.cloud",
       desc: "Acme Cloud Scale Plan",
@@ -73,7 +72,7 @@ export async function seedInitialDashboardTelemetry(db: DbPoolLike): Promise<voi
       token: "USDC",
       rail: "ROUTER_CONTRACT",
       expectedRaw: "599000000",
-      feeRaw: "2396000",
+      feeRaw: "0",
       txHash: "0x4e9a2c1188ff7733221100998877665544332211aabbccddeeff001122334455",
       payer: "0x90f79bf6eb2c4f870365e785982e1f101e93b906",
       recipient: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
@@ -93,13 +92,13 @@ export async function seedInitialDashboardTelemetry(db: DbPoolLike): Promise<voi
          $1, $2, $3, $4, $5, $6,
          $7::bigint, $8::chain_id, $9, $10, $11::payment_rail,
          $12::numeric, $12::numeric, $13::numeric, $12::numeric,
-         'PAID', 5, 3, $14, TRUE,
+         'PAID', 5, 3, FALSE, TRUE,
          'http://localhost:3000/demo/saas-billing?paid=1',
          'http://localhost:3000/demo/saas-billing',
-         NOW() - ($15::text || ' hours')::interval + INTERVAL '30 minutes',
-         NOW() - ($15::text || ' hours')::interval + INTERVAL '60 minutes',
-         NOW() - ($15::text || ' hours')::interval,
-         NOW() - ($15::text || ' hours')::interval - INTERVAL '2 minutes'
+         NOW() - ($14::text || ' hours')::interval + INTERVAL '30 minutes',
+         NOW() - ($14::text || ' hours')::interval + INTERVAL '60 minutes',
+         NOW() - ($14::text || ' hours')::interval,
+         NOW() - ($14::text || ' hours')::interval - INTERVAL '2 minutes'
        ) ON CONFLICT (id) DO NOTHING`,
       [
         o.id,
@@ -115,7 +114,6 @@ export async function seedInitialDashboardTelemetry(db: DbPoolLike): Promise<voi
         o.rail,
         o.expectedRaw,
         o.feeRaw,
-        o.rail === "DIRECT_TRANSFER",
         String(o.hoursAgo),
       ],
     );
@@ -133,7 +131,7 @@ export async function seedInitialDashboardTelemetry(db: DbPoolLike): Promise<voi
          payer_address, token_address, raw_amount, fee_settled_onchain, finalized_at
        ) VALUES (
          $1, $2, $3::chain_id, $4, 0, 24189012, '0xabc001',
-         $5, $6, $7::numeric, $8, NOW() - ($9::text || ' hours')::interval
+         $5, $6, $7::numeric, TRUE, NOW() - ($8::text || ' hours')::interval
        ) ON CONFLICT (chain, tx_hash, log_index) DO NOTHING`,
       [
         `${o.chain}:${o.txHash}:0`,
@@ -143,12 +141,11 @@ export async function seedInitialDashboardTelemetry(db: DbPoolLike): Promise<voi
         o.payer,
         tokenAddr,
         o.expectedRaw,
-        o.rail !== "DIRECT_TRANSFER",
         String(o.hoursAgo),
       ],
     );
 
-    const evtId = `evt_live_seed_${crypto.randomBytes(6).toString("hex")}`;
+    const evtId = `zh_evt_test_seed_${crypto.randomBytes(6).toString("hex")}`;
     await db.query(
       `INSERT INTO webhook_events (
          id, merchant_id, session_id, event_type, payload_json, signature_header,
@@ -182,19 +179,4 @@ export async function seedInitialDashboardTelemetry(db: DbPoolLike): Promise<voi
       ],
     );
   }
-
-  // Deduct the seeded Rail B $0.596 fee from demo merchant Credit Tank so ledger matches 100%
-  await db.query(
-    `UPDATE merchants SET credit_balance_micro_usd = 4404000 WHERE id = $1 AND credit_balance_micro_usd = 5000000`,
-    [DEMO_MERCHANT_ID],
-  );
-  await db.query(
-    `INSERT INTO credit_ledger_entries (
-       id, merchant_id, session_id, delta_micro_usd, balance_after, entry_type, note
-     ) VALUES (
-       'crd_seed_railb_8823', $1, 'cs_live_ap_pro_8823', -596000, 4404000,
-       'RAIL_B_FEE_DEDUCTION', 'Rail B 0.4% routing fee for session cs_live_ap_pro_8823'
-     ) ON CONFLICT (id) DO NOTHING`,
-    [DEMO_MERCHANT_ID],
-  );
 }
