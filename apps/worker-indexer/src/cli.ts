@@ -1,11 +1,23 @@
-import { base, arbitrum } from "viem/chains";
+import { arbitrum, base, bsc, polygon } from "viem/chains";
 import type { Address } from "viem";
 import { createDbPool, runMigrations, seedSupportedTokens } from "@zerohold/db";
 import { EvmChainIndexer } from "./evm-indexer.js";
 import { SolanaReferenceIndexer } from "./solana-indexer.js";
 import { WebhookDeliveryEngine } from "./webhook-worker.js";
 
+const PLACEHOLDER_SOLANA_WALLET = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+
 async function startStandaloneWorker() {
+  if (
+    process.env.NODE_ENV === "production" &&
+    (!process.env.PLATFORM_SOLANA_FEE_WALLET ||
+      process.env.PLATFORM_SOLANA_FEE_WALLET === PLACEHOLDER_SOLANA_WALLET)
+  ) {
+    throw new Error(
+      "SECURITY FATAL (HIGH-03): PLATFORM_SOLANA_FEE_WALLET must be explicitly set in production.",
+    );
+  }
+
   const db = createDbPool();
   await runMigrations(db);
   await seedSupportedTokens(db);
@@ -37,14 +49,41 @@ async function startStandaloneWorker() {
     5n,
   );
 
+  // LOW-02: Active Polygon PoS (32 confirmations -> 64-block dynamic reorg window) & BNB Chain (15 confirmations -> 30-block window) indexers
+  const polygonIndexer = new EvmChainIndexer(
+    db,
+    "polygon",
+    polygon,
+    [
+      process.env.POLYGON_RPC_PRIMARY ?? "https://polygon-bor-rpc.publicnode.com",
+      process.env.POLYGON_RPC_FALLBACK ?? "https://polygon.llamarpc.com",
+    ],
+    (process.env.POLYGON_ROUTER_ADDRESS ?? routerAddress) as Address,
+    32n,
+  );
+
+  const bscIndexer = new EvmChainIndexer(
+    db,
+    "bsc",
+    bsc,
+    [
+      process.env.BSC_RPC_PRIMARY ?? "https://bsc-rpc.publicnode.com",
+      process.env.BSC_RPC_FALLBACK ?? "https://binance.llamarpc.com",
+    ],
+    (process.env.BSC_ROUTER_ADDRESS ?? routerAddress) as Address,
+    15n,
+  );
+
   const solanaIndexer = new SolanaReferenceIndexer(
     db,
-    process.env.PLATFORM_SOLANA_FEE_WALLET ?? "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin",
+    process.env.PLATFORM_SOLANA_FEE_WALLET ?? PLACEHOLDER_SOLANA_WALLET,
   );
 
   const webhookEngine = new WebhookDeliveryEngine(db);
 
-  console.log("[zerohold/worker-indexer] Started multi-chain Reorg scanner & Webhook delivery worker.");
+  console.log(
+    "[zerohold/worker-indexer] Started multi-chain Reorg scanner (Base, Arbitrum, Polygon, BSC, Solana) & SSRF-guarded Webhook worker.",
+  );
 
   const loop = async () => {
     try {
@@ -52,6 +91,8 @@ async function startStandaloneWorker() {
       if (process.env.ENABLE_LIVE_MAINNET_POLLING === "true") {
         await baseIndexer.tick();
         await arbIndexer.tick();
+        await polygonIndexer.tick();
+        await bscIndexer.tick();
         await solanaIndexer.tick();
       }
     } catch (err) {

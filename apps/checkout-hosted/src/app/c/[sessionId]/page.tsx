@@ -7,6 +7,19 @@ import { renderSVG } from "uqr";
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
 const MARKETING_URL = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://zeroholdpay.com").replace(/\/$/, "");
 
+function sanitizeRedirectHref(rawUrl: string | undefined | null): string {
+  if (!rawUrl) return MARKETING_URL;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+    return MARKETING_URL;
+  } catch {
+    return MARKETING_URL;
+  }
+}
+
 interface TokenOption {
   chain: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
   symbol: string;
@@ -23,9 +36,20 @@ interface SessionDetail {
     id: string;
     name: string;
     fee_bps: number;
+    fee_routing_mode?: "SAAS_DIRECT" | "PROTOCOL_SPLIT";
+    fee_recipient?: string | null;
     rail_b_enabled: boolean;
   };
-  status: "OPEN" | "DETECTED" | "CONFIRMING" | "PAID" | "UNDERPAID" | "EXPIRED" | "COMPLIANCE_HOLD";
+  status:
+    | "OPEN"
+    | "DETECTED"
+    | "CONFIRMING"
+    | "PAID"
+    | "UNDERPAID"
+    | "EXPIRED"
+    | "GRACE"
+    | "COMPLIANCE_HOLD"
+    | "COMPLIANCE_QUARANTINED";
   compliance_hold_reason?: string | null;
   amount_usd: string;
   fee_usd: string;
@@ -60,6 +84,11 @@ interface RouterQuoteResponse {
   rail: "ROUTER_CONTRACT" | "SOLANA_ATOMIC";
   chain: string;
   chain_id?: number;
+  fee_routing_mode?: "SAAS_DIRECT" | "PROTOCOL_SPLIT";
+  fee_bps?: number;
+  fee_recipient?: string | null;
+  platform_fee_wallet?: string | null;
+  transfer_legs?: number;
   router_address?: string;
   token_symbol: string;
   token_address?: string;
@@ -91,6 +120,8 @@ interface RouterQuoteResponse {
 interface DirectLockResponse {
   rail: "DIRECT_TRANSFER";
   chain: string;
+  fee_routing_mode?: "SAAS_DIRECT" | "PROTOCOL_SPLIT";
+  fee_bps?: number;
   token_symbol: string;
   token_address: string;
   decimals: number;
@@ -108,8 +139,8 @@ const CHAIN_META: Record<
 > = {
   base: { label: "Base", gas: "< $0.003 gas", speed: "~6s · 3 blocks", accent: "#0052FF" },
   arbitrum: { label: "Arbitrum One", gas: "< $0.005 gas", speed: "~2s · 5 blocks", accent: "#28A0F0" },
-  solana: { label: "Solana", gas: "< $0.001 gas", speed: "~12s · Finalized", accent: "#14F195" },
-  polygon: { label: "Polygon PoS", gas: "< $0.01 gas", speed: "32 blocks", accent: "#8247E5" },
+  solana: { label: "Solana", gas: "< $0.001 gas", speed: "~12s · Finalized", accent: "#10B981" },
+  polygon: { label: "Polygon PoS", gas: "< $0.01 gas", speed: "32 blocks", accent: "#06B6D4" },
   bsc: { label: "BNB Chain", gas: "~$0.03 gas", speed: "18-dec · 15 blocks", accent: "#F0B90B" },
 };
 
@@ -159,9 +190,8 @@ export default function HostedCheckoutSessionPage() {
     return () => clearInterval(timer);
   }, []);
 
-  // Fetch quote or lock direct fingerprint when user changes tab / chain / token
   const refreshRailQuote = useCallback(async () => {
-    if (!sessionId || !session || session.status === "PAID") return;
+    if (!sessionId || !session || session.status !== "OPEN") return;
     setQuoteLoading(true);
     setActionError(null);
     try {
@@ -223,11 +253,11 @@ export default function HostedCheckoutSessionPage() {
   }, [session?.available_tokens]);
 
   const qrSvg = useMemo(() => {
-      if (!directLock?.qr_payload) return "";
+    if (!directLock?.qr_payload) return "";
     return renderSVG(directLock.qr_payload, {
       border: 1,
       pixelSize: 4,
-      blackColor: "#0A2540",
+      blackColor: "#0A0F1C",
       whiteColor: "#FFFFFF",
     });
   }, [directLock?.qr_payload]);
@@ -245,7 +275,6 @@ export default function HostedCheckoutSessionPage() {
     setPaySubmitting(true);
     setActionError(null);
     try {
-      // Ensure quote/lock is initialized first
       if (!session?.rail) {
         await refreshRailQuote();
       }
@@ -273,7 +302,6 @@ export default function HostedCheckoutSessionPage() {
 
   async function handleWalletOneClickPay() {
     setActionError(null);
-    // First re-verify OFAC & quote with current payerAddress
     setPaySubmitting(true);
     try {
       const quoteRes = await fetch(`${API_URL}/v1/checkout/sessions/${sessionId}/quote-router`, {
@@ -288,11 +316,10 @@ export default function HostedCheckoutSessionPage() {
       });
       const quoteData = await quoteRes.json();
       if (!quoteRes.ok) {
-        throw new Error(quoteData.error?.message ?? "OFAC or quote verification failed");
+        throw new Error(quoteData.error?.message ?? "Compliance screening or quote verification failed");
       }
       setRouterQuote(quoteData);
 
-      // Step 1: Detect transaction on block N (1 confirmation) -> Step 2: Finalize after 900ms for smooth visual feedback
       await fetch(`${API_URL}/v1/demo/simulate-onchain`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -330,9 +357,9 @@ export default function HostedCheckoutSessionPage() {
 
   if (!session) {
     return (
-      <div className="min-h-[calc(100vh-4px)] flex items-center justify-center bg-stripe-canvas">
-        <div className="flex items-center gap-3 text-sm text-stripe-slate">
-          <div className="h-4 w-4 rounded-full border-2 border-stripe-blurple border-t-transparent animate-spin" />
+      <div className="min-h-[calc(100vh-4px)] flex items-center justify-center bg-zh-canvas">
+        <div className="flex items-center gap-3 text-sm text-zh-slate">
+          <div className="h-4 w-4 rounded-full border-2 border-zh-emerald border-t-transparent animate-spin" />
           <span>Loading non-custodial checkout session…</span>
         </div>
       </div>
@@ -342,60 +369,66 @@ export default function HostedCheckoutSessionPage() {
   const mm = String(Math.floor(remainingSeconds / 60)).padStart(2, "0");
   const ss = String(remainingSeconds % 60).padStart(2, "0");
   const activePayment = session.payments.find((p) => !p.orphaned);
-
   const fingerprintParts = directLock?.display_amount.split(".") ?? [];
+
+  const feeMode = session.merchant.fee_routing_mode ?? (session.merchant.fee_bps > 0 ? "PROTOCOL_SPLIT" : "SAAS_DIRECT");
+  const committedFeeRecipient =
+    routerQuote?.fee_recipient ??
+    routerQuote?.platform_fee_wallet ??
+    session.merchant.fee_recipient ??
+    null;
 
   return (
     <div className="min-h-screen grid grid-cols-1 md:grid-cols-12">
-      {/* LEFT COLUMN — Lead Bank Frosted Atmospheric Summary */}
-      <aside className="md:col-span-5 bg-white/55 backdrop-blur-2xl border-b md:border-b-0 md:border-r border-white/80 px-6 py-8 md:px-10 lg:px-12 md:py-14 flex flex-col justify-between">
+      {/* LEFT COLUMN — Precision Minimalist Order Summary */}
+      <aside className="md:col-span-5 bg-white/70 backdrop-blur-2xl border-b md:border-b-0 md:border-r border-zh-border px-6 py-8 md:px-10 lg:px-12 md:py-14 flex flex-col justify-between">
         <div className="max-w-md mx-auto md:mx-0 md:ml-auto w-full">
-          {/* Merchant back & brand */}
           <div className="flex items-center justify-between mb-8">
             <a
-              href={session.cancel_url}
-              className="group inline-flex items-center gap-2.5 text-sm font-medium text-stripe-slate hover:text-stripe-ink transition"
+              href={sanitizeRedirectHref(session.cancel_url)}
+              rel="noopener noreferrer"
+              className="group inline-flex items-center gap-2.5 text-sm font-medium text-zh-slate hover:text-zh-obsidian transition"
             >
-              <span className="text-stripe-muted group-hover:-translate-x-0.5 transition-transform">
+              <span className="text-zh-muted group-hover:-translate-x-0.5 transition-transform">
                 ←
               </span>
-              <span className="h-7 w-7 rounded-full bg-stripe-ink text-white text-xs font-semibold flex items-center justify-center shadow-sm">
+              <span className="h-7 w-7 rounded-full bg-zh-obsidian text-white text-xs font-semibold flex items-center justify-center shadow-sm">
                 {session.merchant.name.slice(0, 1).toUpperCase()}
               </span>
-              <span className="font-semibold text-stripe-ink">{session.merchant.name}</span>
-              <span className="rounded bg-amber-100 text-amber-800 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide">
+              <span className="font-semibold text-zh-obsidian">{session.merchant.name}</span>
+              <span className="rounded bg-zh-emeraldSoft border border-emerald-200 text-zh-emeraldDark px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide">
                 Non-Custodial
               </span>
             </a>
 
-            <span className="tabular-nums text-xs font-medium text-stripe-muted bg-white border border-stripe-border rounded-full px-2.5 py-1">
+            <span className="font-mono tabular-nums text-xs font-medium text-zh-muted bg-white border border-zh-border rounded-full px-2.5 py-1">
               Expires {mm}:{ss}
             </span>
           </div>
 
           {/* Big Tabular Price */}
           <div className="mb-8">
-            <p className="text-sm font-medium text-stripe-muted mb-1">
+            <p className="text-sm font-medium text-zh-muted mb-1">
               {session.description ?? "Direct Stablecoin Order"}
             </p>
             <div className="flex items-baseline gap-2">
-              <span className="text-4xl lg:text-[42px] font-semibold tracking-tight text-stripe-ink tabular-nums">
+              <span className="font-mono text-4xl lg:text-[42px] font-semibold tracking-tight text-zh-obsidian tabular-nums">
                 ${session.amount_usd}
               </span>
-              <span className="text-sm font-medium text-stripe-muted">USD equiv.</span>
+              <span className="text-sm font-medium text-zh-muted">USD equiv.</span>
             </div>
             {session.client_reference_id && (
-              <p className="mt-1.5 text-xs text-stripe-muted font-mono">
+              <p className="mt-1.5 text-xs text-zh-muted font-mono">
                 Ref: {session.client_reference_id}
               </p>
             )}
           </div>
 
-          {/* Order Breakdown + Zero-Balance Atomic Split Proof */}
-          <div className="rounded-xl bg-white border border-stripe-border p-5 shadow-sm space-y-3.5">
-            <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-stripe-muted">
-              <span>On-Chain Atomic Split</span>
-              <span className="text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-full px-2 py-0.5 text-[10px]">
+          {/* Order Breakdown + Dual Fee Routing Disclosure */}
+          <div className="rounded-xl bg-white border border-zh-border p-5 shadow-sm space-y-3.5">
+            <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-zh-muted">
+              <span>On-Chain Settlement ({feeMode})</span>
+              <span className="text-zh-emeraldDark bg-zh-emeraldSoft border border-emerald-200 rounded-full px-2 py-0.5 font-mono text-[10px]">
                 0 Contract Balance
               </span>
             </div>
@@ -403,28 +436,37 @@ export default function HostedCheckoutSessionPage() {
             <div className="space-y-2.5 pt-1 text-sm">
               <div className="flex items-center justify-between">
                 <div>
-                  <div className="font-medium text-stripe-ink">
+                  <div className="font-medium text-zh-obsidian">
                     Merchant Wallet ({((10000 - session.merchant.fee_bps) / 100).toFixed(2)}%)
                   </div>
-                  <div className="text-[11px] font-mono text-stripe-muted truncate max-w-[210px]">
+                  <div className="text-[11px] font-mono text-zh-muted truncate max-w-[215px]">
                     {session.merchant_recipient_address ?? "Direct 1-hop settlement"}
                   </div>
                 </div>
-                <span className="tabular-nums font-semibold text-stripe-ink">
+                <span className="font-mono tabular-nums font-semibold text-zh-obsidian">
                   ${session.merchant_net_usd}
                 </span>
               </div>
 
-              <div className="flex items-center justify-between text-xs text-stripe-slate">
-                <span>
-                  Zerohold Tech Routing Fee ({(session.merchant.fee_bps / 100).toFixed(2)}%)
-                </span>
-                <span className="tabular-nums">${session.fee_usd}</span>
+              <div className="flex items-start justify-between text-xs text-zh-slate">
+                <div>
+                  <div>
+                    {session.merchant.fee_bps === 0
+                      ? "On-Chain Protocol Fee (0.00% · SAAS_DIRECT)"
+                      : `Committed Protocol Split (${(session.merchant.fee_bps / 100).toFixed(2)}%)`}
+                  </div>
+                  {session.merchant.fee_bps > 0 && committedFeeRecipient && (
+                    <div className="text-[10.5px] font-mono text-zh-muted truncate max-w-[215px]">
+                      Fee Recipient: {committedFeeRecipient}
+                    </div>
+                  )}
+                </div>
+                <span className="font-mono tabular-nums">${session.fee_usd}</span>
               </div>
 
-              <div className="border-t border-stripe-border pt-2.5 flex items-center justify-between font-semibold text-stripe-ink">
+              <div className="border-t border-zh-border pt-2.5 flex items-center justify-between font-semibold text-zh-obsidian">
                 <span>Total due</span>
-                <span className="tabular-nums">
+                <span className="font-mono tabular-nums">
                   {activeTab === "EXCHANGE_B" && directLock
                     ? `${directLock.display_amount} ${directLock.token_symbol}`
                     : `${session.amount_usd} ${selectedToken}`}
@@ -433,27 +475,27 @@ export default function HostedCheckoutSessionPage() {
             </div>
           </div>
 
-          {/* Security & Iron Laws Footer Badges */}
-          <div className="mt-6 space-y-2.5 text-xs text-stripe-muted">
+          {/* Security & Non-Custodial Badges */}
+          <div className="mt-6 space-y-2.5 text-xs text-zh-muted">
             <div className="flex items-start gap-2">
-              <span className="text-emerald-600 font-bold">✓</span>
+              <span className="text-zh-emeraldDark font-bold">✓</span>
               <span>
-                <strong className="text-stripe-slate">Zero Custody Pool:</strong> Funds settle directly into {session.merchant.name}&apos;s hardware/multisig wallet in the same block.
+                <strong className="text-zh-slate">Zero Custody Pool:</strong> Funds transfer directly into {session.merchant.name}&apos;s bound cold wallet in the same block.
               </span>
             </div>
             <div className="flex items-start gap-2">
-              <span className="text-emerald-600 font-bold">✓</span>
+              <span className="text-zh-emeraldDark font-bold">✓</span>
               <span>
-                <strong className="text-stripe-slate">Chainalysis OFAC Oracle:</strong> Read-only screening (<code className="text-[11px]">0x40C5…C8fb</code>) with zero KYC friction.
+                <strong className="text-zh-slate">Multi-Layer Sanctions &amp; KYT Shield:</strong> Read-only Chainalysis on-chain oracle &amp; OFAC SDN screening.
               </span>
             </div>
           </div>
         </div>
 
-        <div className="max-w-md mx-auto md:mx-0 md:ml-auto w-full mt-10 pt-4 border-t border-stripe-border/70 flex items-center justify-between text-xs text-stripe-muted">
+        <div className="max-w-md mx-auto md:mx-0 md:ml-auto w-full mt-10 pt-4 border-t border-zh-border flex items-center justify-between text-xs text-zh-muted">
           <span className="inline-flex items-center gap-2">
             <span>
-              Powered by <strong className="text-stripe-ink">Zerohold</strong>
+              Powered by <strong className="text-zh-obsidian">Zerohold</strong>
             </span>
             <span className="text-slate-300">·</span>
             <a
@@ -471,29 +513,29 @@ export default function HostedCheckoutSessionPage() {
             </a>
           </span>
           <div className="flex items-center gap-3">
-            <a href={`${MARKETING_URL}/legal/terms`} target="_blank" rel="noopener noreferrer" className="hover:text-stripe-ink">
+            <a href={`${MARKETING_URL}/legal/terms`} target="_blank" rel="noopener noreferrer" className="hover:text-zh-obsidian">
               Terms
             </a>
-            <a href={`${MARKETING_URL}/legal/privacy`} target="_blank" rel="noopener noreferrer" className="hover:text-stripe-ink">
+            <a href={`${MARKETING_URL}/legal/privacy`} target="_blank" rel="noopener noreferrer" className="hover:text-zh-obsidian">
               Privacy
             </a>
           </div>
         </div>
       </aside>
 
-      {/* RIGHT COLUMN — Frosted Glass Conversion Studio */}
-      <main className="md:col-span-7 bg-white/75 backdrop-blur-xl px-6 py-8 md:px-10 lg:px-14 md:py-14">
+      {/* RIGHT COLUMN — Precision Checkout Studio */}
+      <main className="md:col-span-7 bg-white/80 backdrop-blur-xl px-6 py-8 md:px-10 lg:px-14 md:py-14">
         <div className="max-w-lg mx-auto md:mx-0 w-full">
-          {session.status === "COMPLIANCE_HOLD" ? (
-            <div className="rounded-2xl border border-rose-200 bg-rose-50/50 p-8 shadow-stripe-checkout">
+          {session.status === "COMPLIANCE_QUARANTINED" || session.status === "COMPLIANCE_HOLD" ? (
+            <div className="rounded-2xl border border-rose-200 bg-rose-50/50 p-8 shadow-zh-checkout">
               <div className="h-12 w-12 rounded-full bg-rose-600 text-white flex items-center justify-center text-xl font-bold mb-5 shadow-sm">
                 !
               </div>
-              <h1 className="text-2xl font-semibold tracking-tight text-stripe-ink mb-1.5">
-                Held for compliance review
+              <h1 className="text-2xl font-semibold tracking-tight text-zh-obsidian mb-1.5">
+                Quarantined by compliance screening
               </h1>
-              <p className="text-sm text-stripe-slate mb-4">
-                Automatic order fulfillment is paused while {session.merchant.name} reviews this transfer.
+              <p className="text-sm text-zh-slate mb-4">
+                Automatic fulfillment and <code>checkout.session.completed</code> webhook dispatch have been suppressed pending compliance review by {session.merchant.name}.
               </p>
               {session.compliance_hold_reason && (
                 <div className="rounded-xl bg-white border border-rose-200 p-3.5 font-mono text-xs text-rose-800">
@@ -502,39 +544,39 @@ export default function HostedCheckoutSessionPage() {
               )}
             </div>
           ) : session.status === "PAID" ? (
-            /* STRIPE CHECKOUT EMERALD FINALIZED SCREEN */
-            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-8 shadow-stripe-checkout">
-              <div className="h-12 w-12 rounded-full bg-emerald-600 text-white flex items-center justify-center text-2xl font-bold mb-5 shadow-sm">
+            /* EMERALD FINALIZED SETTLEMENT SCREEN */
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-8 shadow-zh-checkout">
+              <div className="h-12 w-12 rounded-full bg-zh-emeraldDark text-white flex items-center justify-center text-2xl font-bold mb-5 shadow-sm">
                 ✓
               </div>
-              <h1 className="text-2xl font-semibold tracking-tight text-stripe-ink mb-1.5">
+              <h1 className="text-2xl font-semibold tracking-tight text-zh-obsidian mb-1.5">
                 Payment finalized on-chain
               </h1>
-              <p className="text-sm text-stripe-slate mb-6">
-                Your non-custodial payment reached finality ({session.confirmations}/{session.required_confirmations} confirmations) and {session.merchant.name} has been notified via signed HMAC webhook.
+              <p className="text-sm text-zh-slate mb-6">
+                Your non-custodial transfer reached finality ({session.confirmations}/{session.required_confirmations} confirmations) and {session.merchant.name} has been notified via signed HMAC webhook.
               </p>
 
-              <div className="rounded-xl bg-white border border-stripe-border p-4 space-y-2.5 text-xs mb-6">
+              <div className="rounded-xl bg-white border border-zh-border p-4 space-y-2.5 text-xs mb-6">
                 <div className="flex justify-between">
-                  <span className="text-stripe-muted">Session ID</span>
-                  <span className="font-mono text-stripe-ink">{session.id}</span>
+                  <span className="text-zh-muted">Session ID</span>
+                  <span className="font-mono text-zh-obsidian">{session.id}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-stripe-muted">Network & Rail</span>
-                  <span className="font-semibold text-stripe-ink uppercase">
+                  <span className="text-zh-muted">Network &amp; Rail</span>
+                  <span className="font-semibold text-zh-obsidian uppercase">
                     {session.locked_chain} · {session.locked_token} ({session.rail})
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-stripe-muted">Settled Amount</span>
-                  <span className="font-semibold tabular-nums text-emerald-700">
+                  <span className="text-zh-muted">Settled Amount</span>
+                  <span className="font-mono font-semibold tabular-nums text-emerald-700">
                     {session.expected_display_amount} {session.locked_token}
                   </span>
                 </div>
                 {activePayment && (
                   <div className="flex justify-between">
-                    <span className="text-stripe-muted">Transaction Hash</span>
-                    <span className="font-mono text-stripe-blurple truncate max-w-[240px]">
+                    <span className="text-zh-muted">Transaction Hash</span>
+                    <span className="font-mono text-zh-emeraldDark truncate max-w-[240px]">
                       {activePayment.tx_hash}
                     </span>
                   </div>
@@ -542,16 +584,17 @@ export default function HostedCheckoutSessionPage() {
               </div>
 
               <a
-                href={session.success_url}
-                className="w-full inline-flex items-center justify-center rounded-full bg-stripe-blurple hover:bg-stripe-blurpleDark text-white font-medium text-sm py-3.5 px-6 transition shadow-sm"
+                href={sanitizeRedirectHref(session.success_url)}
+                rel="noopener noreferrer"
+                className="w-full inline-flex items-center justify-center rounded-full bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-medium text-sm py-3.5 px-6 transition shadow-sm"
               >
                 Continue to {session.merchant.name} →
               </a>
             </div>
           ) : (
             <>
-              <h2 className="text-lg font-semibold tracking-tight text-stripe-ink mb-4">
-                1. Select network & whitelisted stablecoin
+              <h2 className="text-lg font-semibold tracking-tight text-zh-obsidian mb-4">
+                1. Select network &amp; whitelisted stablecoin
               </h2>
 
               {/* Chain & Token Grid */}
@@ -572,19 +615,19 @@ export default function HostedCheckoutSessionPage() {
                       }}
                       className={`text-left rounded-xl border p-3 transition ${
                         isSelected
-                          ? "border-stripe-blurple ring-2 ring-stripe-blurple/15 bg-indigo-50/30"
-                          : "border-stripe-border hover:border-slate-300 bg-white"
+                          ? "border-zh-emerald ring-2 ring-zh-emerald/20 bg-zh-emeraldSoft/50"
+                          : "border-zh-border hover:border-slate-300 bg-white"
                       }`}
                     >
                       <div className="flex items-center justify-between mb-1">
-                        <span className="text-xs font-semibold text-stripe-ink">{meta.label}</span>
+                        <span className="text-xs font-semibold text-zh-obsidian">{meta.label}</span>
                         <span
                           className="h-2 w-2 rounded-full"
                           style={{ backgroundColor: meta.accent }}
                         />
                       </div>
-                      <div className="text-[11px] text-stripe-muted">{meta.gas}</div>
-                      <div className="text-[10px] text-stripe-slate mt-0.5 font-medium">
+                      <div className="font-mono text-[11px] text-zh-muted">{meta.gas}</div>
+                      <div className="text-[10px] text-zh-slate mt-0.5 font-medium">
                         {meta.speed}
                       </div>
                     </button>
@@ -594,7 +637,7 @@ export default function HostedCheckoutSessionPage() {
 
               {/* Token pills for selected chain */}
               <div className="flex items-center gap-2 mb-7">
-                <span className="text-xs font-medium text-stripe-muted mr-1">Token:</span>
+                <span className="text-xs font-medium text-zh-muted mr-1">Token:</span>
                 {(chainTokenMap.get(selectedChain) ?? []).map((tok) => (
                   <button
                     key={tok.symbol}
@@ -602,8 +645,8 @@ export default function HostedCheckoutSessionPage() {
                     onClick={() => setSelectedToken(tok.symbol)}
                     className={`rounded-full px-3.5 py-1 text-xs font-semibold border transition flex items-center gap-1.5 ${
                       selectedToken === tok.symbol
-                        ? "bg-stripe-ink text-white border-stripe-ink"
-                        : "bg-white text-stripe-slate border-stripe-border hover:border-slate-300"
+                        ? "bg-zh-obsidian text-white border-zh-obsidian"
+                        : "bg-white text-zh-slate border-zh-border hover:border-slate-300"
                     }`}
                   >
                     <span>{tok.symbol}</span>
@@ -611,24 +654,24 @@ export default function HostedCheckoutSessionPage() {
                       <span className="text-[10px] opacity-80 font-normal">Permit</span>
                     )}
                     {tok.decimals === 18 && (
-                      <span className="text-[10px] text-amber-300 font-normal">18d</span>
+                      <span className="text-[10px] text-emerald-300 font-normal">18d</span>
                     )}
                   </button>
                 ))}
               </div>
 
               {/* Dual-Rail Segmented Switcher */}
-              <h2 className="text-lg font-semibold tracking-tight text-stripe-ink mb-3">
+              <h2 className="text-lg font-semibold tracking-tight text-zh-obsidian mb-3">
                 2. Choose payment method
               </h2>
-              <div className="grid grid-cols-2 rounded-xl bg-stripe-canvas p-1 border border-stripe-border mb-6">
+              <div className="grid grid-cols-2 rounded-xl bg-zh-canvas p-1 border border-zh-border mb-6">
                 <button
                   type="button"
                   onClick={() => setActiveTab("WALLET_A")}
                   className={`rounded-lg py-2.5 px-3 text-xs font-semibold transition ${
                     activeTab === "WALLET_A"
-                      ? "bg-white text-stripe-ink shadow-sm"
-                      : "text-stripe-muted hover:text-stripe-ink"
+                      ? "bg-white text-zh-obsidian shadow-sm"
+                      : "text-zh-muted hover:text-zh-obsidian"
                   }`}
                 >
                   ⚡ Web3 Wallet 1-Click
@@ -638,8 +681,8 @@ export default function HostedCheckoutSessionPage() {
                   onClick={() => setActiveTab("EXCHANGE_B")}
                   className={`rounded-lg py-2.5 px-3 text-xs font-semibold transition ${
                     activeTab === "EXCHANGE_B"
-                      ? "bg-white text-stripe-ink shadow-sm"
-                      : "text-stripe-muted hover:text-stripe-ink"
+                      ? "bg-white text-zh-obsidian shadow-sm"
+                      : "text-zh-muted hover:text-zh-obsidian"
                   }`}
                 >
                   🏦 Exchange QR / Binance
@@ -648,18 +691,18 @@ export default function HostedCheckoutSessionPage() {
 
               {actionError && (
                 <div className="mb-5 rounded-xl bg-red-50 border border-red-200 p-3.5 text-xs text-red-700 leading-relaxed">
-                  <strong>Security / Protocol Alert:</strong> {actionError}
+                  <strong>Security / Compliance Alert:</strong> {actionError}
                 </div>
               )}
 
-              {/* RAIL A: WEB3 WALLET 1-CLICK (EIP-2612 PERMIT / SOLANA ATOMIC) */}
+              {/* RAIL A: WEB3 WALLET 1-CLICK (EIP-2612 PERMIT / SOLANA DIRECT SPL) */}
               {activeTab === "WALLET_A" && (
-                <div className="rounded-2xl border border-stripe-border p-5 shadow-stripe-checkout space-y-4">
+                <div className="rounded-2xl border border-zh-border bg-white p-5 shadow-zh-checkout space-y-4">
                   {selectedChain !== "solana" && (
                     <div>
                       <div className="flex items-center justify-between mb-1.5">
-                        <label className="text-xs font-medium text-stripe-slate">
-                          Connected Payer Wallet (OFAC Pre-Check)
+                        <label className="text-xs font-medium text-zh-slate">
+                          Connected Payer Wallet (Sanctions &amp; KYT Pre-Check)
                         </label>
                         <div className="flex items-center gap-2 text-[11px]">
                           <button
@@ -677,7 +720,7 @@ export default function HostedCheckoutSessionPage() {
                             onClick={() =>
                               setPayerAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
                             }
-                            className="text-stripe-blurple hover:underline"
+                            className="text-zh-emeraldDark hover:underline"
                           >
                             Clean Wallet
                           </button>
@@ -687,21 +730,21 @@ export default function HostedCheckoutSessionPage() {
                         type="text"
                         value={payerAddress}
                         onChange={(e) => setPayerAddress(e.target.value)}
-                        className="w-full rounded-lg border border-stripe-border px-3 py-2 text-xs font-mono text-stripe-ink focus:outline-none focus:ring-2 focus:ring-stripe-blurple/30 focus:border-stripe-blurple"
+                        className="w-full rounded-lg border border-zh-border px-3 py-2 text-xs font-mono text-zh-obsidian focus:outline-none focus:ring-2 focus:ring-zh-emerald/30 focus:border-zh-emerald"
                       />
                     </div>
                   )}
 
-                  {/* Phase 3 Cross-Chain Any-Asset Flash Relay Selector */}
+                  {/* Cross-Chain Flash Relay Selector */}
                   {selectedChain !== "solana" && (
                     <div>
-                      <label className="block text-xs font-medium text-stripe-slate mb-1.5">
-                        Cross-Chain Flash Route (Phase 3 Any-Token to Merchant {selectedToken})
+                      <label className="block text-xs font-medium text-zh-slate mb-1.5">
+                        Cross-Chain Flash Route (Any-Token to Merchant {selectedToken})
                       </label>
                       <select
                         value={crossChainOrigin}
                         onChange={(e) => setCrossChainOrigin(e.target.value)}
-                        className="w-full rounded-lg border border-stripe-border px-3 py-2 text-xs text-stripe-ink bg-white focus:outline-none focus:ring-2 focus:ring-stripe-blurple/30"
+                        className="w-full rounded-lg border border-zh-border px-3 py-2 text-xs text-zh-obsidian bg-white focus:outline-none focus:ring-2 focus:ring-zh-emerald/30"
                       >
                         <option value="">
                           Direct {CHAIN_META[selectedChain]?.label} {selectedToken} (0 slippage)
@@ -717,7 +760,7 @@ export default function HostedCheckoutSessionPage() {
                         </option>
                       </select>
                       {routerQuote?.cross_chain_relay && (
-                        <div className="mt-2 rounded-lg bg-indigo-50/70 border border-indigo-200 px-3 py-2 text-[11px] text-indigo-900">
+                        <div className="mt-2 rounded-lg bg-zh-emeraldSoft border border-emerald-200 px-3 py-2 text-[11px] text-emerald-950">
                           <strong>{routerQuote.cross_chain_relay.provider}:</strong>{" "}
                           {routerQuote.cross_chain_relay.route_note}
                         </div>
@@ -730,57 +773,60 @@ export default function HostedCheckoutSessionPage() {
                     type="button"
                     onClick={handleWalletOneClickPay}
                     disabled={paySubmitting || quoteLoading}
-                    className="w-full rounded-xl bg-stripe-blurple hover:bg-stripe-blurpleDark active:scale-[0.995] text-white font-semibold text-sm py-3.5 px-5 transition shadow-sm disabled:opacity-60 flex items-center justify-center gap-2"
+                    className="w-full rounded-xl bg-zh-obsidian hover:bg-zh-emeraldDark active:scale-[0.995] text-white font-semibold text-sm py-3.5 px-5 transition shadow-sm disabled:opacity-60 flex items-center justify-center gap-2"
                   >
                     {paySubmitting ? (
                       <>
                         <span className="h-4 w-4 rounded-full border-2 border-white border-t-transparent animate-spin" />
-                        <span>Settling atomic split on {CHAIN_META[selectedChain]?.label}…</span>
+                        <span>Settling direct transfer on {CHAIN_META[selectedChain]?.label}…</span>
                       </>
                     ) : selectedChain === "solana" ? (
                       <span>
-                        Sign Solana 2-Leg Atomic Tx ({session.amount_usd} {selectedToken})
+                        Sign Solana {session.merchant.fee_bps > 0 ? "2-Leg Split" : "1-Leg Direct"} Tx ({session.amount_usd} {selectedToken})
                       </span>
                     ) : routerQuote?.supports_eip2612_permit ? (
                       <span>
-                        Sign EIP-2612 Permit & Pay {session.amount_usd} {selectedToken}
+                        Sign EIP-2612 Permit &amp; Pay {session.amount_usd} {selectedToken}
                       </span>
                     ) : (
                       <span>
-                        Approve & Pay {session.amount_usd} {selectedToken}
+                        Approve &amp; Pay {session.amount_usd} {selectedToken}
                       </span>
                     )}
                   </button>
 
                   {/* Cryptographic Quote Proof Inspector */}
                   {routerQuote && (
-                    <div className="pt-2 border-t border-stripe-border">
+                    <div className="pt-2 border-t border-zh-border">
                       <button
                         type="button"
                         onClick={() => setShowProofDetails(!showProofDetails)}
-                        className="text-[11px] font-medium text-stripe-muted hover:text-stripe-ink flex items-center justify-between w-full"
+                        className="font-mono text-[11px] font-medium text-zh-muted hover:text-zh-obsidian flex items-center justify-between w-full"
                       >
                         <span>
                           {routerQuote.rail === "SOLANA_ATOMIC"
-                            ? `O(1) Ephemeral Reference Pubkey: ${routerQuote.solana_reference_pubkey?.slice(0, 16)}…`
-                            : `Verified EIP-712 OrderQuote · MAX_FEE_BPS <= 200`}
+                            ? `O(1) Reference Pubkey (${routerQuote.transfer_legs ?? 1}-Leg): ${routerQuote.solana_reference_pubkey?.slice(0, 14)}…`
+                            : `Verified EIP-712 OrderQuote · ${routerQuote.fee_routing_mode ?? feeMode} · MAX_FEE_BPS <= 100`}
                         </span>
                         <span>{showProofDetails ? "Hide ▲" : "Inspect Quote ▼"}</span>
                       </button>
 
                       {showProofDetails && (
-                        <pre className="mt-2 rounded-lg bg-stripe-ink text-slate-200 p-3 text-[10px] overflow-x-auto leading-relaxed font-mono">
+                        <pre className="mt-2 rounded-lg bg-zh-obsidian text-slate-200 p-3 text-[10px] overflow-x-auto leading-relaxed font-mono">
                           {JSON.stringify(
                             routerQuote.rail === "SOLANA_ATOMIC"
                               ? {
                                   rail: routerQuote.rail,
+                                  feeRoutingMode: routerQuote.fee_routing_mode ?? feeMode,
+                                  transferLegs: routerQuote.transfer_legs ?? 1,
                                   referencePubkey: routerQuote.solana_reference_pubkey,
-                                  merchantNetRaw: routerQuote.display_amount,
+                                  merchantNetDisplay: routerQuote.display_amount,
                                   txBase64Preview:
                                     routerQuote.serialized_transaction_base64?.slice(0, 44) + "...",
                                 }
                               : {
                                   router: routerQuote.router_address,
+                                  feeRoutingMode: routerQuote.fee_routing_mode ?? feeMode,
                                   permitFrontrunGuard: "try IERC20Permit.permit(...) {} catch {}",
                                   quote: routerQuote.quote,
                                   signature: routerQuote.signature?.slice(0, 34) + "...",
@@ -797,33 +843,33 @@ export default function HostedCheckoutSessionPage() {
 
               {/* RAIL B: EXCHANGE QR DIRECT TRANSFER (BINANCE / OKX MICRO-FINGERPRINT) */}
               {activeTab === "EXCHANGE_B" && (
-                <div className="rounded-2xl border border-stripe-border p-5 shadow-stripe-checkout space-y-4">
+                <div className="rounded-2xl border border-zh-border bg-white p-5 shadow-zh-checkout space-y-4">
                   {directLock ? (
                     <>
                       <div className="flex flex-col sm:flex-row items-center gap-5">
                         <div
-                          className="shrink-0 rounded-xl border border-stripe-border p-2.5 bg-white shadow-sm"
+                          className="shrink-0 rounded-xl border border-zh-border p-2.5 bg-white shadow-sm"
                           style={{ width: 148, height: 148 }}
                           dangerouslySetInnerHTML={{ __html: qrSvg }}
                         />
                         <div className="space-y-2.5 w-full">
-                          <div className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 text-[11px] font-semibold text-stripe-blurple">
+                          <div className="inline-flex items-center gap-1.5 rounded-full bg-zh-emeraldSoft border border-emerald-200 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-zh-emeraldDark">
                             <span>Concurrency Slot #{directLock.slot} Locked</span>
                           </div>
                           <div>
-                            <div className="text-xs text-stripe-muted">
+                            <div className="text-xs text-zh-muted">
                               Withdraw exact 4-decimal amount (after CEX fee):
                             </div>
-                            <div className="mt-1 flex items-center justify-between rounded-lg bg-stripe-canvas border border-stripe-border px-3 py-2">
-                              <span className="text-xl font-bold tabular-nums tracking-tight text-stripe-ink">
+                            <div className="mt-1 flex items-center justify-between rounded-lg bg-zh-canvas border border-zh-border px-3 py-2">
+                              <span className="font-mono text-xl font-bold tabular-nums tracking-tight text-zh-obsidian">
                                 {fingerprintParts[0]}.
-                                <span className="text-stripe-blurple">{fingerprintParts[1]}</span>{" "}
+                                <span className="text-zh-emeraldDark">{fingerprintParts[1]}</span>{" "}
                                 <span className="text-sm font-semibold">{directLock.token_symbol}</span>
                               </span>
                               <button
                                 type="button"
                                 onClick={() => copyText("amt", directLock.display_amount)}
-                                className="text-xs font-semibold text-stripe-blurple hover:underline"
+                                className="text-xs font-semibold text-zh-emeraldDark hover:underline"
                               >
                                 {copiedField === "amt" ? "Copied ✓" : "Copy"}
                               </button>
@@ -833,19 +879,19 @@ export default function HostedCheckoutSessionPage() {
                       </div>
 
                       <div>
-                        <div className="flex items-center justify-between text-xs text-stripe-muted mb-1">
+                        <div className="flex items-center justify-between text-xs text-zh-muted mb-1">
                           <span>
                             Merchant Direct {CHAIN_META[selectedChain]?.label} Address (100% direct)
                           </span>
                           <button
                             type="button"
                             onClick={() => copyText("addr", directLock.merchant_address)}
-                            className="font-semibold text-stripe-blurple hover:underline"
+                            className="font-semibold text-zh-emeraldDark hover:underline"
                           >
                             {copiedField === "addr" ? "Copied ✓" : "Copy Address"}
                           </button>
                         </div>
-                        <div className="rounded-lg bg-stripe-canvas border border-stripe-border px-3 py-2 font-mono text-xs text-stripe-ink break-all">
+                        <div className="rounded-lg bg-zh-canvas border border-zh-border px-3 py-2 font-mono text-xs text-zh-obsidian break-all">
                           {directLock.merchant_address}
                         </div>
                       </div>
@@ -855,7 +901,7 @@ export default function HostedCheckoutSessionPage() {
                       </div>
                     </>
                   ) : (
-                    <div className="py-8 text-center text-xs text-stripe-muted">
+                    <div className="py-8 text-center text-xs text-zh-muted">
                       {quoteLoading
                         ? "Allocating concurrency-safe 4-decimal fingerprint…"
                         : "Unable to lock direct transfer slot."}
@@ -865,30 +911,30 @@ export default function HostedCheckoutSessionPage() {
               )}
 
               {/* LIVE BLOCK CONFIRMATION & REORG STATE TRACKER */}
-              <div className="mt-6 rounded-xl border border-stripe-border bg-stripe-canvas/70 p-4">
+              <div className="mt-6 rounded-xl border border-zh-border bg-zh-canvas/80 p-4">
                 <div className="flex items-center justify-between text-xs mb-2">
-                  <span className="font-semibold text-stripe-ink">
+                  <span className="font-semibold text-zh-obsidian">
                     Chain Finality Status:{" "}
                     <span
                       className={
                         session.status === "UNDERPAID"
                           ? "text-amber-700"
                           : session.status === "DETECTED" || session.status === "CONFIRMING"
-                            ? "text-stripe-blurple"
-                            : "text-stripe-muted"
+                            ? "text-zh-emeraldDark"
+                            : "text-zh-muted"
                       }
                     >
                       {session.status}
                     </span>
                   </span>
-                  <span className="tabular-nums text-stripe-muted">
+                  <span className="font-mono tabular-nums text-zh-muted">
                     {session.confirmations} / {session.required_confirmations} blocks
                   </span>
                 </div>
                 <div className="w-full h-2 rounded-full bg-slate-200 overflow-hidden">
                   <div
                     className={`h-full transition-all duration-500 ${
-                      session.status === "UNDERPAID" ? "bg-amber-500" : "bg-stripe-blurple"
+                      session.status === "UNDERPAID" ? "bg-amber-500" : "bg-zh-emerald"
                     }`}
                     style={{
                       width:
@@ -915,20 +961,20 @@ export default function HostedCheckoutSessionPage() {
                 )}
               </div>
 
-              {/* SANDBOX ON-CHAIN SIMULATOR BAR (Test Rail A, Rail B, Reorg & Underpaid live!) */}
+              {/* SANDBOX ON-CHAIN SIMULATOR BAR */}
               <div className="mt-5 rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4">
                 <div className="flex items-center justify-between mb-2.5">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-stripe-slate">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-zh-slate">
                     Sandbox On-Chain Indexer Simulator
                   </span>
-                  <span className="text-[10px] text-stripe-muted">Drives real DB & Webhooks</span>
+                  <span className="text-[10px] text-zh-muted">Drives real DB &amp; Webhooks</span>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   <button
                     type="button"
                     disabled={paySubmitting}
                     onClick={() => runChainSimulation("STEP_DETECT")}
-                    className="rounded-lg bg-white border border-stripe-border hover:border-stripe-blurple px-2.5 py-2 text-[11px] font-medium text-stripe-ink transition"
+                    className="rounded-lg bg-white border border-zh-border hover:border-zh-obsidian px-2.5 py-2 text-[11px] font-medium text-zh-obsidian transition"
                   >
                     1. Detect Tx (1/{session.required_confirmations})
                   </button>
@@ -936,7 +982,7 @@ export default function HostedCheckoutSessionPage() {
                     type="button"
                     disabled={paySubmitting}
                     onClick={() => runChainSimulation("INSTANT_FINALIZE")}
-                    className="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-2.5 py-2 text-[11px] font-semibold text-white transition"
+                    className="rounded-lg bg-zh-emeraldDark hover:bg-emerald-700 px-2.5 py-2 text-[11px] font-semibold text-white transition"
                   >
                     2. Finalize PAID ✓
                   </button>
@@ -944,7 +990,7 @@ export default function HostedCheckoutSessionPage() {
                     type="button"
                     disabled={paySubmitting}
                     onClick={() => runChainSimulation("REORG_ROLLBACK")}
-                    className="rounded-lg bg-white border border-stripe-border hover:border-amber-500 px-2.5 py-2 text-[11px] font-medium text-amber-800 transition"
+                    className="rounded-lg bg-white border border-zh-border hover:border-amber-500 px-2.5 py-2 text-[11px] font-medium text-amber-800 transition"
                   >
                     Simulate Reorg
                   </button>
@@ -952,7 +998,7 @@ export default function HostedCheckoutSessionPage() {
                     type="button"
                     disabled={paySubmitting}
                     onClick={() => runChainSimulation("UNDERPAID")}
-                    className="rounded-lg bg-white border border-stripe-border hover:border-red-400 px-2.5 py-2 text-[11px] font-medium text-red-700 transition"
+                    className="rounded-lg bg-white border border-zh-border hover:border-red-400 px-2.5 py-2 text-[11px] font-medium text-red-700 transition"
                   >
                     Simulate Underpaid
                   </button>

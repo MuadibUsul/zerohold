@@ -1,4 +1,4 @@
-// 15-Line Express.js Stripe-Compatible Webhook Handler Template
+// 15-Line Express.js Zerohold HMAC-SHA256 Webhook Handler Template
 import express from "express";
 import Zerohold from "@zerohold/sdk";
 

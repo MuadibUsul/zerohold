@@ -7,23 +7,22 @@ export const SITE_URL = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://zeroholdpa
 export const SITE = {
   name: "Zerohold",
   url: SITE_URL,
-  title: "Zerohold — Non-Custodial Stablecoin Payment Infrastructure",
+  title: "Zerohold — Non-Custodial Dual-Rail Web3 Payment Routing Infrastructure",
   shortDescription:
-    "Non-custodial stablecoin payments for AI SaaS and developers. Funds settle directly to the merchant's wallet in the same transaction — zero custody, 0.40% routing fee.",
+    "Non-custodial dual-rail stablecoin payment routing for AI SaaS and developers. Funds settle 100% directly to the merchant's wallet in SAAS_DIRECT mode — zero custody, zero admin control.",
   description:
-    "Zerohold is a non-custodial stablecoin payment gateway. Customer payments in USDC/USDT are split atomically on-chain and settle directly to the merchant's own wallet — Zerohold never holds funds or private keys. Stripe-compatible API, HMAC webhooks, hosted checkout and HTTP 402 micropayments for AI agents on Base, Arbitrum, Polygon, BNB Chain and Solana.",
+    "Zerohold is non-custodial dual-rail Web3 payment routing infrastructure. Customer payments in USDC and USDT transfer directly from payer to the merchant's own wallet on-chain — Zerohold never holds funds or private keys. Ergonomic REST API and Node SDK (zh_ native resource IDs), HMAC-SHA256 webhooks, permissionless recurring mandates, hosted checkout, and HTTP 402 micropayments for AI agents across Base, Arbitrum, Polygon, BNB Chain, and Solana.",
   keywords: [
-    "non-custodial payment gateway",
-    "stablecoin payments",
+    "non-custodial payment routing infrastructure",
+    "dual-rail stablecoin payments",
     "USDC payments API",
-    "USDT checkout",
-    "crypto payment gateway for SaaS",
-    "Stripe alternative crypto",
+    "USDT hosted checkout",
+    "Web3 payment routing for SaaS",
     "x402 HTTP 402 payments",
     "AI agent micropayments",
-    "Base USDC",
-    "Solana Pay",
-    "EIP-2612 permit checkout",
+    "Base USDC EIP-2612 permit",
+    "Solana Pay atomic transfer",
+    "permissionless subscription mandates",
   ],
   locale: "en_US",
   operator: {

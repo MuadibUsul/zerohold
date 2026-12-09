@@ -54,6 +54,7 @@ export default function AcceptableUsePage() {
         <li>Weapons, ammunition, explosives and their components where prohibited by law.</li>
         <li>Child sexual abuse material or any content sexualizing minors; non-consensual intimate content.</li>
         <li>Unlicensed gambling, lotteries or betting.</li>
+        <li>Darknet marketplaces, ransomware, extortion, or illicit cyber-services.</li>
         <li>Unregistered securities offerings, investment schemes promising returns, or unlicensed financial services.</li>
         <li>Mixers, tumblers or other services designed to obscure the origin of digital assets.</li>
         <li>Counterfeit or stolen goods, and products infringing intellectual property.</li>

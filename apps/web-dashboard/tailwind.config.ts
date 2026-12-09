@@ -5,33 +5,31 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        stripe: {
-          blurple: "#635BFF",
-          blurpleDark: "#5851EA",
-          ink: "#0A2540",
-          inkLight: "#1A365D",
-          slate: "#425466",
-          muted: "#697386",
-          canvas: "#F6F9FC",
-          border: "#E3E8EE",
-          cyan: "#00D4FF",
-          emerald: "#09825D",
-          emeraldBright: "#00D924",
-          coral: "#FF7A59",
-          violet: "#A960EE",
+        zh: {
+          obsidian: "#0A0F1C",
+          obsidianLight: "#1E293B",
+          slate: "#334155",
+          muted: "#64748B",
+          canvas: "#F8FAFC",
+          border: "#E2E8F0",
+          emerald: "#10B981",
+          emeraldDark: "#059669",
+          emeraldSoft: "#ECFDF5",
+          cyan: "#06B6D4",
+          teal: "#0E7490",
         },
       },
       boxShadow: {
-        "stripe-card":
-          "0 13px 27px -5px rgba(50, 50, 93, 0.10), 0 8px 16px -8px rgba(0, 0, 0, 0.10)",
-        "stripe-elevated":
-          "0 30px 60px -12px rgba(50, 50, 93, 0.18), 0 18px 36px -18px rgba(0, 0, 0, 0.16)",
-        "stripe-button":
-          "0 6px 16px -2px rgba(99, 91, 255, 0.38), 0 2px 6px -1px rgba(10, 37, 64, 0.12)",
-        "lead-glass":
-          "inset 0 1px 1px 0 rgba(255, 255, 255, 0.92), 0 13px 27px -5px rgba(50, 50, 93, 0.09), 0 8px 16px -8px rgba(10, 37, 64, 0.08)",
-        "lead-nav":
-          "0 13px 32px -6px rgba(50, 50, 93, 0.12), inset 0 1px 0 0 rgba(255, 255, 255, 0.9)",
+        "zh-card":
+          "0 12px 26px -6px rgba(10, 15, 28, 0.08), 0 6px 14px -6px rgba(10, 15, 28, 0.06)",
+        "zh-elevated":
+          "0 28px 56px -12px rgba(10, 15, 28, 0.18), 0 16px 32px -16px rgba(10, 15, 28, 0.12)",
+        "zh-button":
+          "0 6px 16px -2px rgba(16, 185, 129, 0.28), 0 2px 6px -1px rgba(10, 15, 28, 0.14)",
+        "zh-glass":
+          "inset 0 1px 1px 0 rgba(255, 255, 255, 0.92), 0 12px 26px -6px rgba(10, 15, 28, 0.07), 0 6px 14px -6px rgba(10, 15, 28, 0.05)",
+        "zh-nav":
+          "0 12px 30px -6px rgba(10, 15, 28, 0.10), inset 0 1px 0 0 rgba(255, 255, 255, 0.92)",
       },
     },
   },

@@ -37,21 +37,21 @@ export function CookieNotice() {
       aria-label="Cookie notice"
       className="fixed z-[60] bottom-5 inset-x-0 px-4 flex justify-center pointer-events-none"
     >
-      <div className="pointer-events-auto w-full max-w-[860px] rounded-full bg-white/92 backdrop-blur-xl border border-[#E3E8EE] shadow-[0_12px_40px_rgba(10,37,64,0.12)] pl-6 pr-2 py-2 flex flex-col sm:flex-row items-center gap-3 sm:gap-6 max-sm:rounded-[22px] max-sm:p-4">
-        <p className="flex-1 text-[13.5px] leading-[1.5] text-[#425466] text-center sm:text-left">
+      <div className="pointer-events-auto w-full max-w-[860px] rounded-full bg-white/92 backdrop-blur-xl border border-zh-border shadow-[0_12px_40px_rgba(10,15,28,0.12)] pl-6 pr-2 py-2 flex flex-col sm:flex-row items-center gap-3 sm:gap-6 max-sm:rounded-[22px] max-sm:p-4">
+        <p className="flex-1 text-[13.5px] leading-[1.5] text-zh-slate text-center sm:text-left">
           No ads or tracking cookies — only essential storage to keep the console working.{" "}
-          <Link href="/legal/cookies" className="text-[#0A2540] underline underline-offset-2 hover:text-[#635BFF]">
+          <Link href="/legal/cookies" className="text-zh-obsidian underline underline-offset-2 hover:text-zh-emeraldDark">
             Cookie Policy
           </Link>
-          <span className="text-[#C1C9D2]"> · </span>
-          <Link href="/legal/privacy" className="text-[#0A2540] underline underline-offset-2 hover:text-[#635BFF]">
+          <span className="text-slate-300"> · </span>
+          <Link href="/legal/privacy" className="text-zh-obsidian underline underline-offset-2 hover:text-zh-emeraldDark">
             Privacy
           </Link>
         </p>
         <button
           type="button"
           onClick={dismiss}
-          className="shrink-0 rounded-full bg-[#0A2540] hover:bg-[#1A3A5C] px-6 py-2.5 text-[13.5px] font-medium text-white transition"
+          className="shrink-0 rounded-full bg-zh-obsidian hover:bg-zh-emeraldDark px-6 py-2.5 text-[13.5px] font-medium text-white transition"
         >
           Got it
         </button>

@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { cors } from "hono/cors";
-import { isAddress, type Address, type Hex } from "viem";
-import { base } from "viem/chains";
+import { createPublicClient, decodeEventLog, http, isAddress, type Address, type Hex } from "viem";
+import { arbitrum, base, bsc, polygon } from "viem/chains";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import {
   buildOtpAuthUri,
@@ -11,27 +13,32 @@ import {
   CHAINALYSIS_SANCTIONS_ORACLE_ADDRESS,
   computeRoutingFeeRaw,
   computeSessionBytes32,
-  computeTotpCode,
+  createComplianceScreener,
   decryptSecret,
   encryptSecret,
+  evaluateGeoIpHeaders,
   formatMicroUsd,
   formatTokenRaw,
   generateMerchantApiKeys,
   generateTotpSecret,
+  INSECURE_DEV_AES_KEY_HEX,
   lockDirectTransferFingerprint,
+  MAX_PROTOCOL_FEE_BPS,
   microUsdToTokenRaw,
   parseUsdToMicroUsd,
   recordComplianceScreening,
-  screenAddressWithChainalysisOracle,
+  resolveEffectiveFeeBps,
+  resolveFeeRoutingMode,
   signRouterOrderQuote,
   topUpMerchantCreditTank,
-  verifyTotpCode,
+  verifyTotpCodeWithStep,
   type ComplianceScreeningContext,
+  type FeeRoutingMode,
+  type KytAdapterFn,
   type OracleReaderFn,
 } from "@zerohold/core-ledger";
 import {
   DEMO_MERCHANT_ID,
-  DEMO_MERCHANT_SECRET_KEY,
   type DbPoolLike,
 } from "@zerohold/db";
 import {
@@ -43,7 +50,9 @@ import {
   generateSolanaReferencePubkey,
 } from "@zerohold/solana-pay";
 import {
+  assertSafeWebhookUrl,
   enqueueSessionWebhookEvent,
+  ERC20_TRANSFER_EVENT,
   EvmChainIndexer,
   WebhookDeliveryEngine,
 } from "@zerohold/worker-indexer";
@@ -62,12 +71,85 @@ const ROUTER_ADDRESSES: Record<string, Address> = {
   bsc: (process.env.BSC_ROUTER_ADDRESS ?? "0x8A791620dd6260079BF849Dc5567aDC3F2FdC318") as Address,
 };
 
+const KNOWN_INSECURE_HARDHAT_PRIVATE_KEYS = new Set([
+  "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+  "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+  "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",
+]);
+
 const DEFAULT_SIGNER_PK: Hex =
   (process.env.QUOTE_SIGNER_PRIVATE_KEY as Hex | undefined) ??
   "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
 
+const INSECURE_PLACEHOLDER_SOLANA_WALLET = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
 const PLATFORM_SOLANA_FEE_WALLET =
-  process.env.PLATFORM_SOLANA_FEE_WALLET ?? "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+  process.env.PLATFORM_SOLANA_FEE_WALLET ?? INSECURE_PLACEHOLDER_SOLANA_WALLET;
+
+const PLATFORM_EVM_FEE_WALLET: Address =
+  (process.env.PLATFORM_EVM_FEE_WALLET as Address | undefined) ??
+  "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+
+/**
+ * HIGH-03: Startup cryptographic secret guard. Refuses to start in production if well-known
+ * fallback/test keys or placeholder addresses are left unconfigured.
+ */
+export function assertProductionGatewaySecrets(): void {
+  if (process.env.NODE_ENV !== "production") return;
+  const signerPk = process.env.QUOTE_SIGNER_PRIVATE_KEY?.trim().toLowerCase();
+  if (!signerPk || KNOWN_INSECURE_HARDHAT_PRIVATE_KEYS.has(signerPk)) {
+    throw new Error(
+      "SECURITY FATAL (HIGH-03): QUOTE_SIGNER_PRIVATE_KEY must be set to a unique secret key in production.",
+    );
+  }
+  const aesHex = process.env.ENCRYPTION_KEY_HEX?.trim().toLowerCase();
+  if (!aesHex || aesHex === INSECURE_DEV_AES_KEY_HEX) {
+    throw new Error(
+      "SECURITY FATAL (HIGH-03): ENCRYPTION_KEY_HEX must be set to a unique 32-byte key in production.",
+    );
+  }
+  if (resolveFeeRoutingMode() === "PROTOCOL_SPLIT") {
+    const solFee = process.env.PLATFORM_SOLANA_FEE_WALLET?.trim();
+    if (!solFee || solFee === INSECURE_PLACEHOLDER_SOLANA_WALLET) {
+      throw new Error(
+        "SECURITY FATAL (HIGH-03): PLATFORM_SOLANA_FEE_WALLET must be explicitly configured when FEE_ROUTING_MODE=PROTOCOL_SPLIT in production.",
+      );
+    }
+  }
+}
+
+/**
+ * HIGH-05: Strict checkout redirect URL validator. Rejects javascript:, data:, vbscript:, blob:,
+ * embedded credentials, and non-HTTPS URLs in production.
+ */
+export function assertSafeRedirectUrl(rawUrl: string, fieldName: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`Invalid ${fieldName}: must be a valid absolute URL`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`Invalid ${fieldName}: must not include embedded credentials`);
+  }
+  const isProd = process.env.NODE_ENV === "production";
+  if (isProd && parsed.protocol !== "https:") {
+    throw new Error(`Invalid ${fieldName}: must use https:// in production`);
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(`SECURITY BLOCK (HIGH-05): Forbidden URL scheme "${parsed.protocol}" in ${fieldName}`);
+  }
+  return parsed.toString();
+}
+
+export type OnchainTransferVerifierFn = (params: {
+  chain: "base" | "arbitrum" | "polygon" | "bsc";
+  txHash: Hex;
+  expectedTokenAddress: Address;
+  expectedRecipient: Address;
+  minRawAmount: bigint;
+}) => Promise<{ verified: boolean; actualRawAmount: bigint; payerAddress?: string }>;
+
+const SESSION_COOKIE_NAME = "zerohold_session";
 
 export interface SaasActivatedPlan {
   planId: "free" | "pro" | "scale";
@@ -92,10 +174,98 @@ export function createApiApp(
     checkoutBaseUrl?: string;
     webhookFetchImpl?: typeof fetch;
     oracleReader?: OracleReaderFn;
+    kytAdapter?: KytAdapterFn;
+    feeRoutingMode?: FeeRoutingMode;
+    onchainTransferVerifier?: OnchainTransferVerifierFn;
+    enableDemoSandbox?: boolean;
   },
 ) {
+  assertProductionGatewaySecrets();
+
+  const isProd = process.env.NODE_ENV === "production";
+  const isDemoSandboxEnabled =
+    options?.enableDemoSandbox ?? (!isProd && process.env.ENABLE_DEMO_SANDBOX !== "false");
+  const defaultFeeRoutingMode = resolveFeeRoutingMode(options?.feeRoutingMode);
+  const complianceScreener = createComplianceScreener({
+    oracleReader: options?.oracleReader,
+    kytAdapter: options?.kytAdapter,
+  });
+
   const app = new Hono();
-  app.use("*", cors());
+
+  // LOW-02: Bound request payload size to 64 KB & restrict credentialed CORS to allowed web origins
+  app.use("*", bodyLimit({ maxSize: 64 * 1024 }));
+  const allowedOrigins = new Set(
+    [
+      process.env.NEXT_PUBLIC_SITE_URL,
+      process.env.NEXT_PUBLIC_DASHBOARD_URL,
+      process.env.NEXT_PUBLIC_CHECKOUT_URL,
+      ...(isProd ? [] : ["http://localhost:3000", "http://localhost:3001", "http://127.0.0.1:3000", "http://127.0.0.1:3001"]),
+    ]
+      .filter((x): x is string => Boolean(x))
+      .map((u) => u.replace(/\/$/, "")),
+  );
+  app.use(
+    "*",
+    cors({
+      origin: (origin) => {
+        if (!origin) return "";
+        const clean = origin.replace(/\/$/, "");
+        return allowedOrigins.has(clean) ? origin : "";
+      },
+      credentials: true,
+      allowHeaders: [
+        "Content-Type",
+        "Authorization",
+        "X-Zerohold-402-Payment",
+        "X-Zerohold-Terms-Accept",
+      ],
+      allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    }),
+  );
+
+  // Workstream 4.1 & 5.1: Multi-layer Geo-IP Compliance Boundary (HTTP 451 Unavailable For Legal Reasons)
+  app.use("*", async (c, next) => {
+    const geo = evaluateGeoIpHeaders(c.req.raw.headers);
+    if (!geo.allowed) {
+      return c.json(
+        {
+          error: {
+            code: "geo_restricted_jurisdiction",
+            status: 451,
+            country: geo.country,
+            region: geo.compositeRegion ?? geo.region,
+            message:
+              geo.reason ??
+              "Zerohold non-custodial routing interfaces are unavailable in this jurisdiction due to regional compliance restrictions.",
+          },
+        },
+        451,
+      );
+    }
+    await next();
+  });
+
+  // HIGH-04 & MED-03: Sliding-window in-memory IP rate limiter for sensitive auth & session-lock routes
+  const ipBuckets = new Map<string, { count: number; resetAt: number }>();
+  function checkRateLimit(c: Context, bucketKey: string, maxRequests: number, windowMs: number): boolean {
+    const ip =
+      c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
+      c.req.header("x-real-ip")?.trim() ||
+      "127.0.0.1";
+    const key = `${bucketKey}:${ip}`;
+    const now = Date.now();
+    const cur = ipBuckets.get(key);
+    if (!cur || cur.resetAt <= now) {
+      ipBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      return true;
+    }
+    if (cur.count >= maxRequests) {
+      return false;
+    }
+    cur.count += 1;
+    return true;
+  }
 
   const checkoutBaseUrl = (
     options?.checkoutBaseUrl ??
@@ -134,9 +304,8 @@ export function createApiApp(
     merchantId?: string | null;
     sessionId?: string | null;
   }) {
-    const result = await screenAddressWithChainalysisOracle(params.address, {
+    const result = await complianceScreener.screenAddress(params.address, {
       chain: params.chain,
-      oracleReader: options?.oracleReader,
     });
     await recordComplianceScreening(db, {
       merchantId: params.merchantId ?? null,
@@ -148,61 +317,213 @@ export function createApiApp(
     return result;
   }
 
-  async function resolveAuthenticatedMerchant(authHeader?: string | null, merchantIdHeader?: string | null) {
+  interface AuthenticatedMerchantRow {
+    id: string;
+    email: string;
+    name: string;
+    publishable_key: string | null;
+    api_key_prefix: string;
+    webhook_url: string | null;
+    webhook_secret_encrypted: string;
+    fee_bps: number;
+    fee_routing_mode: string;
+    credit_balance_micro_usd: string;
+    totp_secret_encrypted: string | null;
+    totp_pending_secret_encrypted: string | null;
+    totp_enabled: boolean;
+    totp_last_used_step: string | null;
+    totp_failed_attempts: number;
+    totp_locked_until: string | null;
+    tos_accepted_at: string | null;
+    tos_version: string | null;
+    created_at: string;
+  }
+
+  /**
+   * CRIT-01 & MED-04 Remediation:
+   * Authenticates strictly via `Authorization: Bearer zh_mk_...` SHA-256 lookup OR a valid
+   * `HttpOnly` server-side `zerohold_session` cookie. The unauthenticated `X-Zerohold-Merchant-Id`
+   * header fallback has been permanently removed.
+   */
+  async function resolveAuthenticatedMerchant(c: Context): Promise<AuthenticatedMerchantRow | null> {
+    const authHeader = c.req.header("authorization");
     if (authHeader && authHeader.startsWith("Bearer ")) {
       const token = authHeader.slice("Bearer ".length).trim();
+      if (!token) return null;
       const sha = crypto.createHash("sha256").update(token, "utf8").digest("hex");
-      const res = await db.query<{
-        id: string;
-        email: string;
-        name: string;
-        publishable_key: string | null;
-        api_key_prefix: string;
-        webhook_url: string | null;
-        webhook_secret_encrypted: string;
-        fee_bps: number;
-        credit_balance_micro_usd: string;
-        totp_secret_encrypted: string | null;
-        totp_enabled: boolean;
-        created_at: string;
-      }>(
+      const res = await db.query<AuthenticatedMerchantRow>(
         `SELECT id, email, name, publishable_key, api_key_prefix, webhook_url,
-                webhook_secret_encrypted, fee_bps, credit_balance_micro_usd::text,
-                totp_secret_encrypted, totp_enabled, created_at::text
+                webhook_secret_encrypted, fee_bps,
+                COALESCE(fee_routing_mode, 'SAAS_DIRECT') AS fee_routing_mode,
+                credit_balance_micro_usd::text,
+                totp_secret_encrypted, totp_pending_secret_encrypted, totp_enabled,
+                totp_last_used_step::text, totp_failed_attempts, totp_locked_until::text,
+                tos_accepted_at::text, tos_version, created_at::text
          FROM merchants
          WHERE api_key_sha256 = $1`,
         [sha],
       );
-      if (res.rows[0]) return res.rows[0];
-      return null;
+      return res.rows[0] ?? null;
     }
 
-    const fallbackId = merchantIdHeader || DEMO_MERCHANT_ID;
-    const res = await db.query<{
-      id: string;
-      email: string;
-      name: string;
-      publishable_key: string | null;
-      api_key_prefix: string;
-      webhook_url: string | null;
-      webhook_secret_encrypted: string;
-      fee_bps: number;
-      credit_balance_micro_usd: string;
-      totp_secret_encrypted: string | null;
-      totp_enabled: boolean;
-      created_at: string;
-    }>(
-      `SELECT id, email, name, publishable_key, api_key_prefix, webhook_url,
-              webhook_secret_encrypted, fee_bps, credit_balance_micro_usd::text,
-              totp_secret_encrypted, totp_enabled, created_at::text
-       FROM merchants
-       WHERE id IN ($1, $2)
-       ORDER BY CASE WHEN id = $1 THEN 0 ELSE 1 END
-       LIMIT 1`,
-      [fallbackId, DEMO_MERCHANT_ID],
-    );
-    return res.rows[0] ?? null;
+    const sessionToken = getCookie(c, SESSION_COOKIE_NAME);
+    if (sessionToken) {
+      const tokenSha = crypto.createHash("sha256").update(sessionToken, "utf8").digest("hex");
+      const res = await db.query<AuthenticatedMerchantRow>(
+        `SELECT m.id, m.email, m.name, m.publishable_key, m.api_key_prefix, m.webhook_url,
+                m.webhook_secret_encrypted, m.fee_bps,
+                COALESCE(m.fee_routing_mode, 'SAAS_DIRECT') AS fee_routing_mode,
+                m.credit_balance_micro_usd::text,
+                m.totp_secret_encrypted, m.totp_pending_secret_encrypted, m.totp_enabled,
+                m.totp_last_used_step::text, m.totp_failed_attempts, m.totp_locked_until::text,
+                m.tos_accepted_at::text, m.tos_version, m.created_at::text
+         FROM merchant_sessions ms
+         JOIN merchants m ON m.id = ms.merchant_id
+         WHERE ms.token_sha256 = $1 AND ms.expires_at > NOW()`,
+        [tokenSha],
+      );
+      if (res.rows[0]) return res.rows[0];
+    }
+
+    return null;
   }
+
+  async function issueMerchantSessionCookie(
+    c: Context,
+    merchantId: string,
+    runner: Pick<DbPoolLike, "query"> = db,
+  ): Promise<void> {
+    const rawToken = `zhs_${crypto.randomBytes(32).toString("hex")}`;
+    const tokenSha = crypto.createHash("sha256").update(rawToken, "utf8").digest("hex");
+    await runner.query(
+      `INSERT INTO merchant_sessions (id, merchant_id, token_sha256, expires_at)
+       VALUES ($1, $2, $3, NOW() + INTERVAL '24 hours')`,
+      [`msess_${crypto.randomBytes(10).toString("hex")}`, merchantId, tokenSha],
+    );
+    setCookie(c, SESSION_COOKIE_NAME, rawToken, {
+      httpOnly: true,
+      secure: isProd,
+      sameSite: "Lax",
+      path: "/",
+      maxAge: 86_400,
+    });
+  }
+
+  /**
+   * CRIT-02 & MED-03: Verifies a merchant's 6-digit TOTP code with brute-force lockout (5 attempts -> 15m lock)
+   * and RFC 6238 §5.2 single-use time-step replay rejection.
+   */
+  async function verifyAndConsumeMerchantTotp(
+    merchant: AuthenticatedMerchantRow,
+    encryptedSecretToTest: string,
+    code: string | undefined,
+  ): Promise<{ ok: true; matchedStep: bigint } | { ok: false; status: 400 | 403 | 429; code: string; message: string }> {
+    if (merchant.totp_locked_until && new Date(merchant.totp_locked_until).getTime() > Date.now()) {
+      return {
+        ok: false,
+        status: 429,
+        code: "totp_locked_out",
+        message: "Too many failed 2FA attempts. Account 2FA verification locked for 15 minutes.",
+      };
+    }
+
+    if (!code) {
+      return {
+        ok: false,
+        status: 403,
+        code: "totp_required",
+        message: "Valid 6-digit TOTP authenticator code is required.",
+      };
+    }
+
+    const secret = decryptSecret(encryptedSecretToTest);
+    const lastUsedStep = merchant.totp_last_used_step ? BigInt(merchant.totp_last_used_step) : null;
+    const check = verifyTotpCodeWithStep(secret, code, { lastUsedStep });
+
+    if (!check.valid || check.matchedStep === null) {
+      const nextFailures = (merchant.totp_failed_attempts ?? 0) + 1;
+      await db.query(
+        `UPDATE merchants
+         SET totp_failed_attempts = $1::int,
+             totp_locked_until = CASE WHEN $1::int >= 5 THEN NOW() + INTERVAL '15 minutes' ELSE totp_locked_until END
+         WHERE id = $2`,
+        [nextFailures, merchant.id],
+      );
+      return {
+        ok: false,
+        status: nextFailures >= 5 ? 429 : 403,
+        code: nextFailures >= 5 ? "totp_locked_out" : "invalid_or_replayed_totp",
+        message:
+          nextFailures >= 5
+            ? "Too many failed 2FA attempts. Locked for 15 minutes."
+            : "Invalid or already-used 6-digit TOTP authenticator code.",
+      };
+    }
+
+    await db.query(
+      `UPDATE merchants
+       SET totp_last_used_step = $1::bigint, totp_failed_attempts = 0, totp_locked_until = NULL
+       WHERE id = $2`,
+      [check.matchedStep.toString(), merchant.id],
+    );
+    return { ok: true, matchedStep: check.matchedStep };
+  }
+
+  /**
+   * CRIT-04: Verifies an on-chain ERC-20 Transfer log receipt against official whitelisted stablecoins.
+   */
+  const verifyOnchainTransfer: OnchainTransferVerifierFn =
+    options?.onchainTransferVerifier ??
+    (async ({ chain, txHash, expectedTokenAddress, expectedRecipient, minRawAmount }) => {
+      const viemChain =
+        chain === "arbitrum" ? arbitrum : chain === "polygon" ? polygon : chain === "bsc" ? bsc : base;
+      const rpcUrl =
+        chain === "arbitrum"
+          ? (process.env.ARBITRUM_RPC_PRIMARY ?? "https://arbitrum-one-rpc.publicnode.com")
+          : chain === "polygon"
+            ? (process.env.POLYGON_RPC_PRIMARY ?? "https://polygon-bor-rpc.publicnode.com")
+            : chain === "bsc"
+              ? (process.env.BSC_RPC_PRIMARY ?? "https://bsc-rpc.publicnode.com")
+              : (process.env.BASE_RPC_PRIMARY ?? "https://mainnet.base.org");
+
+      const publicClient = createPublicClient({
+        chain: viemChain,
+        transport: http(rpcUrl, { timeout: 6_000, retryCount: 1 }),
+      });
+
+      const receipt = await publicClient.getTransactionReceipt({ hash: txHash });
+      if (receipt.status !== "success") {
+        return { verified: false, actualRawAmount: 0n };
+      }
+
+      let totalToRecipient = 0n;
+      let detectedSender: string | undefined;
+      for (const log of receipt.logs) {
+        if (log.address.toLowerCase() !== expectedTokenAddress.toLowerCase()) continue;
+        try {
+          const decoded = decodeEventLog({
+            abi: [ERC20_TRANSFER_EVENT],
+            data: log.data,
+            topics: log.topics,
+          });
+          if (
+            decoded.eventName === "Transfer" &&
+            decoded.args.to?.toLowerCase() === expectedRecipient.toLowerCase()
+          ) {
+            totalToRecipient += decoded.args.value ?? 0n;
+            detectedSender = decoded.args.from;
+          }
+        } catch {
+          // non-Transfer log
+        }
+      }
+
+      return {
+        verified: totalToRecipient >= minRawAmount,
+        actualRawAmount: totalToRecipient,
+        payerAddress: detectedSender,
+      };
+    });
 
   function validatePublicWalletAddress(chain: string, address: string): string {
     const trimmed = address.trim();
@@ -238,8 +559,9 @@ export function createApiApp(
       status: "ok",
       service: "zerohold-api-gateway",
       custodyModel: "ZERO_BALANCE_NON_CUSTODIAL",
-      maxProtocolFeeBps: 200,
-      defaultRoutingFeeBps: 40,
+      feeRoutingMode: defaultFeeRoutingMode,
+      maxProtocolFeeBps: MAX_PROTOCOL_FEE_BPS,
+      defaultRoutingFeeBps: defaultFeeRoutingMode === "PROTOCOL_SPLIT" ? 40 : 0,
       ofacOracle: CHAINALYSIS_SANCTIONS_ORACLE_ADDRESS,
       ofacOraclesByChain: CHAINALYSIS_ORACLE_BY_CHAIN,
       failClosedScreening: true,
@@ -306,51 +628,152 @@ export function createApiApp(
   });
 
   // ---------------------------------------------------------------------------
-  // 2. 60-Second Zero-KYB Merchant Registration, Wallets + 2FA TOTP & API Keys
+  // 2. Instant Cryptographic Self-Serve Onboarding, Session Cookies, Wallets + 2FA TOTP & API Keys
   // ---------------------------------------------------------------------------
-  app.get("/v1/merchants/list", async (c) => {
+  app.post("/v1/merchants/session/login", async (c) => {
+    if (!checkRateLimit(c, "session_login", 15, 60_000)) {
+      return c.json({ error: { message: "Too many login attempts. Please wait 1 minute." } }, 429);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { secret_key?: string };
+    const token = body.secret_key?.trim();
+    if (!token) {
+      return c.json({ error: { message: "secret_key is required" } }, 400);
+    }
+    const sha = crypto.createHash("sha256").update(token, "utf8").digest("hex");
+    const res = await db.query<{ id: string; name: string; email: string }>(
+      `SELECT id, name, email FROM merchants WHERE api_key_sha256 = $1`,
+      [sha],
+    );
+    const merchant = res.rows[0];
+    if (!merchant) {
+      return c.json({ error: { message: "Invalid secret API key" } }, 401);
+    }
+    await issueMerchantSessionCookie(c, merchant.id);
+    return c.json({ ok: true, merchant });
+  });
+
+  app.post("/v1/merchants/session/demo", async (c) => {
+    if (!isDemoSandboxEnabled) {
+      return c.json({ error: { message: "Demo sandbox session is disabled in production" } }, 404);
+    }
+    if (!checkRateLimit(c, "session_demo", 30, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    const res = await db.query<{ id: string; name: string; email: string }>(
+      `SELECT id, name, email FROM merchants WHERE id = $1`,
+      [DEMO_MERCHANT_ID],
+    );
+    if (!res.rows[0]) {
+      return c.json({ error: { message: "Demo sandbox workspace not seeded" } }, 404);
+    }
+    await issueMerchantSessionCookie(c, DEMO_MERCHANT_ID);
+    return c.json({ ok: true, merchant: res.rows[0], sandbox: true });
+  });
+
+  app.post("/v1/merchants/session/logout", async (c) => {
+    const sessionToken = getCookie(c, SESSION_COOKIE_NAME);
+    if (sessionToken) {
+      const tokenSha = crypto.createHash("sha256").update(sessionToken, "utf8").digest("hex");
+      await db.query(`DELETE FROM merchant_sessions WHERE token_sha256 = $1`, [tokenSha]);
+    }
+    deleteCookie(c, SESSION_COOKIE_NAME, { path: "/" });
+    return c.json({ ok: true });
+  });
+
+  async function handleListMerchants(c: Context) {
+    const authMerchant = await resolveAuthenticatedMerchant(c);
+    const visibleIds: string[] = [];
+    if (authMerchant) visibleIds.push(authMerchant.id);
+    if (isDemoSandboxEnabled && !visibleIds.includes(DEMO_MERCHANT_ID)) {
+      visibleIds.push(DEMO_MERCHANT_ID);
+    }
+    if (visibleIds.length === 0) {
+      return c.json({ merchants: [] });
+    }
+    const placeholders = visibleIds.map((_, idx) => `$${idx + 1}`).join(", ");
     const rows = await db.query<{
       id: string;
       name: string;
       email: string;
       fee_bps: number;
+      fee_routing_mode: string;
       credit_balance_micro_usd: string;
     }>(
-      `SELECT id, name, email, fee_bps, credit_balance_micro_usd::text
-       FROM merchants ORDER BY created_at ASC`,
+      `SELECT id, name, email, fee_bps,
+              COALESCE(fee_routing_mode, 'SAAS_DIRECT') AS fee_routing_mode,
+              credit_balance_micro_usd::text
+       FROM merchants
+       WHERE id IN (${placeholders})
+       ORDER BY created_at ASC`,
+      visibleIds,
     );
     return c.json({
       merchants: rows.rows.map((m) => ({
         ...m,
+        effective_fee_bps: resolveEffectiveFeeBps(
+          m.fee_bps,
+          options?.feeRoutingMode ?? m.fee_routing_mode,
+        ),
         credit_balance_usd: formatMicroUsd(BigInt(m.credit_balance_micro_usd), 2),
       })),
     });
-  });
+  }
 
-  app.post("/v1/merchants/register", async (c) => {
+  app.get("/v1/merchants", handleListMerchants);
+  app.get("/v1/merchants/list", handleListMerchants);
+
+  async function handleRegisterMerchant(c: Context) {
+    if (!checkRateLimit(c, "merchant_register", 10, 60_000)) {
+      return c.json({ error: { message: "Too many registration attempts. Please wait 1 minute." } }, 429);
+    }
     const body = (await c.req.json()) as {
       email?: string;
       name?: string;
       evmWalletAddress?: string;
       solanaWalletAddress?: string;
       webhookUrl?: string;
+      tosAccepted?: boolean;
+      prohibitedUseAttested?: boolean;
+      tosVersion?: string;
     };
 
     if (!body.email || !body.name) {
       return c.json({ error: { message: "email and name are required" } }, 400);
     }
 
+    if (body.tosAccepted !== true || body.prohibitedUseAttested === false) {
+      return c.json(
+        {
+          error: {
+            code: "tos_attestation_required",
+            message:
+              "Merchant onboarding requires explicit acceptance of the Terms of Service and Prohibited Use Policy attestation (tosAccepted: true).",
+          },
+        },
+        400,
+      );
+    }
+
     let cleanEvm: string | null = null;
     let cleanSol: string | null = null;
-    let evmScreening: Awaited<ReturnType<typeof screenAddressWithChainalysisOracle>> | null = null;
-    let solScreening: Awaited<ReturnType<typeof screenAddressWithChainalysisOracle>> | null = null;
+    let safeWebhookUrl: string | null = isDemoSandboxEnabled
+      ? "http://localhost:4000/v1/demo/webhook-sink"
+      : null;
+    let evmScreening: Awaited<ReturnType<typeof complianceScreener.screenAddress>> | null = null;
+    let solScreening: Awaited<ReturnType<typeof complianceScreener.screenAddress>> | null = null;
 
     try {
+      if (body.webhookUrl && body.webhookUrl.trim()) {
+        safeWebhookUrl = await assertSafeWebhookUrl(body.webhookUrl.trim(), {
+          allowInProcessDemoSink: isDemoSandboxEnabled,
+          resolveDns: !options?.webhookFetchImpl,
+        });
+      }
+
       if (body.evmWalletAddress) {
         cleanEvm = validatePublicWalletAddress("base", body.evmWalletAddress);
-        evmScreening = await screenAddressWithChainalysisOracle(cleanEvm, {
+        evmScreening = await complianceScreener.screenAddress(cleanEvm, {
           chain: "base",
-          oracleReader: options?.oracleReader,
         });
         if (!evmScreening.allowed) {
           await recordComplianceScreening(db, {
@@ -361,9 +784,9 @@ export function createApiApp(
           return c.json(
             {
               error: {
-                code: evmScreening.sanctioned ? "ofac_sanctioned" : "ofac_oracle_unavailable",
+                code: evmScreening.sanctioned ? "compliance_screening_rejected" : "ofac_oracle_unavailable",
                 message: evmScreening.sanctioned
-                  ? "Payout wallet rejected by sanctions screening."
+                  ? "Payout wallet rejected by sanctions or KYT compliance screening."
                   : "Sanctions screening oracle temporarily unavailable (fail-closed). Please retry shortly.",
               },
             },
@@ -374,9 +797,8 @@ export function createApiApp(
 
       if (body.solanaWalletAddress) {
         cleanSol = validatePublicWalletAddress("solana", body.solanaWalletAddress);
-        solScreening = await screenAddressWithChainalysisOracle(cleanSol, {
+        solScreening = await complianceScreener.screenAddress(cleanSol, {
           chain: "solana",
-          oracleReader: options?.oracleReader,
         });
         if (!solScreening.allowed) {
           await recordComplianceScreening(db, {
@@ -387,9 +809,9 @@ export function createApiApp(
           return c.json(
             {
               error: {
-                code: solScreening.sanctioned ? "ofac_sanctioned" : "ofac_oracle_unavailable",
+                code: solScreening.sanctioned ? "compliance_screening_rejected" : "ofac_oracle_unavailable",
                 message: solScreening.sanctioned
-                  ? "Solana payout wallet rejected by OFAC SDN sanctions screening."
+                  ? "Solana payout wallet rejected by sanctions or KYT compliance screening."
                   : "Solana sanctions screening temporarily unavailable (fail-closed).",
               },
             },
@@ -402,8 +824,15 @@ export function createApiApp(
     }
 
     const keys = generateMerchantApiKeys("live");
-    const merchantId = `merch_${crypto.randomBytes(8).toString("hex")}`;
+    const merchantId = `zh_mch_${crypto.randomBytes(8).toString("hex")}`;
     const encryptedWebhookSecret = encryptSecret(keys.webhookSecret);
+    const initialFeeBps = defaultFeeRoutingMode === "PROTOCOL_SPLIT" ? 40 : 0;
+    const tosVersion = body.tosVersion?.trim() || "2026-04-v2";
+    const actorIp =
+      c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
+      c.req.header("x-real-ip")?.trim() ||
+      "127.0.0.1";
+    const tosIpHash = crypto.createHash("sha256").update(actorIp, "utf8").digest("hex");
 
     const client = await db.connect();
     try {
@@ -411,8 +840,9 @@ export function createApiApp(
       await client.query(
         `INSERT INTO merchants (
            id, email, name, publishable_key, api_key_prefix, api_key_sha256,
-           webhook_url, webhook_secret_encrypted, fee_bps, credit_balance_micro_usd
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 40, 5000000)`,
+           webhook_url, webhook_secret_encrypted, fee_bps, fee_routing_mode,
+           credit_balance_micro_usd, tos_accepted_at, tos_version, tos_ip_hash
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 5000000, NOW(), $11, $12)`,
         [
           merchantId,
           body.email.trim().toLowerCase(),
@@ -420,15 +850,19 @@ export function createApiApp(
           keys.publishableKey,
           keys.apiKeyPrefix,
           keys.apiKeySha256,
-          body.webhookUrl?.trim() || "http://localhost:4000/v1/demo/webhook-sink",
+          safeWebhookUrl,
           encryptedWebhookSecret,
+          initialFeeBps,
+          defaultFeeRoutingMode,
+          tosVersion,
+          tosIpHash,
         ],
       );
 
       await client.query(
         `INSERT INTO credit_ledger_entries (
            id, merchant_id, delta_micro_usd, balance_after, entry_type, note
-         ) VALUES ($1, $2, 5000000, 5000000, 'STARTER_GRANT', 'Instant $5.00 Starter Credit ($1,250 free Rail B GMV)')`,
+         ) VALUES ($1, $2, 5000000, 5000000, 'STARTER_GRANT', 'Instant $5.00 SaaS Metering Starter Credit')`,
         [`crd_${crypto.randomBytes(8).toString("hex")}`, merchantId],
       );
 
@@ -466,6 +900,7 @@ export function createApiApp(
         }
       }
 
+      await issueMerchantSessionCookie(c, merchantId, client);
       await client.query("COMMIT");
 
       return c.json(
@@ -474,14 +909,16 @@ export function createApiApp(
             id: merchantId,
             email: body.email.trim().toLowerCase(),
             name: body.name.trim(),
-            fee_bps: 40,
+            fee_bps: initialFeeBps,
+            fee_routing_mode: defaultFeeRoutingMode,
+            tos_version: tosVersion,
             credit_balance_usd: "5.00",
             credit_balance_micro_usd: "5000000",
           },
           credentials: {
             publishable_key: keys.publishableKey,
             secret_key: keys.secretKey, // Shown once!
-            webhook_secret: keys.webhookSecret,
+            webhook_secret: keys.webhookSecret, // Shown once!
           },
         },
         201,
@@ -493,15 +930,15 @@ export function createApiApp(
     } finally {
       client.release();
     }
-  });
+  }
+
+  app.post("/v1/merchants", handleRegisterMerchant);
+  app.post("/v1/merchants/register", handleRegisterMerchant);
 
   app.get("/v1/merchants/me", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) {
-      return c.json({ error: { message: "Unauthorized API key" } }, 401);
+      return c.json({ error: { message: "Unauthorized API key or expired console session" } }, 401);
     }
 
     const wallets = await db.query<{
@@ -517,8 +954,13 @@ export function createApiApp(
       [merchant.id],
     );
 
+    const effectiveMode = resolveFeeRoutingMode(
+      options?.feeRoutingMode ?? merchant.fee_routing_mode,
+    );
+    const effectiveFeeBps = resolveEffectiveFeeBps(merchant.fee_bps, effectiveMode);
     const balanceMicro = BigInt(merchant.credit_balance_micro_usd);
-    const freeRailBGmvMicro = (balanceMicro * 10_000n) / BigInt(Math.max(1, merchant.fee_bps));
+    const freeRailBGmvMicro =
+      effectiveFeeBps > 0 ? (balanceMicro * 10_000n) / BigInt(effectiveFeeBps) : 0n;
 
     return c.json({
       merchant: {
@@ -527,27 +969,72 @@ export function createApiApp(
         name: merchant.name,
         publishable_key: merchant.publishable_key,
         api_key_prefix: merchant.api_key_prefix,
-        demo_secret_key: merchant.id === DEMO_MERCHANT_ID ? DEMO_MERCHANT_SECRET_KEY : undefined,
         webhook_url: merchant.webhook_url,
-        webhook_secret_preview: decryptSecret(merchant.webhook_secret_encrypted).slice(0, 14) + "••••••••",
-        webhook_secret: decryptSecret(merchant.webhook_secret_encrypted),
-        fee_bps: merchant.fee_bps,
+        // MED-04: Never re-expose plaintext webhook_secret or demo_secret_key after creation
+        webhook_secret_preview:
+          decryptSecret(merchant.webhook_secret_encrypted).slice(0, 14) + "••••••••",
+        fee_bps: effectiveFeeBps,
+        configured_fee_bps: merchant.fee_bps,
+        fee_routing_mode: effectiveMode,
         credit_balance_micro_usd: merchant.credit_balance_micro_usd,
         credit_balance_usd: formatMicroUsd(balanceMicro, 2),
-        remaining_rail_b_gmv_usd: formatMicroUsd(freeRailBGmvMicro, 2),
-        low_credit_warning: balanceMicro < 2_000_000n,
+        remaining_rail_b_gmv_usd:
+          effectiveFeeBps > 0 ? formatMicroUsd(freeRailBGmvMicro, 2) : "Unlimited",
+        low_credit_warning: effectiveFeeBps > 0 && balanceMicro < 2_000_000n,
         totp_enabled: merchant.totp_enabled,
+        tos_accepted_at: merchant.tos_accepted_at,
+        tos_version: merchant.tos_version,
+        is_demo_sandbox: isDemoSandboxEnabled && merchant.id === DEMO_MERCHANT_ID,
         created_at: merchant.created_at,
       },
       wallets: wallets.rows,
     });
   });
 
-  app.post("/v1/merchants/api-keys/roll", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
+  app.post("/v1/merchants/fee-mode", async (c) => {
+    if (!checkRateLimit(c, "fee_mode_update", 15, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    const body = (await c.req.json()) as {
+      fee_routing_mode?: "SAAS_DIRECT" | "PROTOCOL_SPLIT";
+      fee_bps?: number;
+    };
+    const nextMode = resolveFeeRoutingMode(body.fee_routing_mode);
+    const requestedBps = body.fee_bps === undefined ? 40 : Number(body.fee_bps);
+    if (
+      nextMode === "PROTOCOL_SPLIT" &&
+      (!Number.isInteger(requestedBps) || requestedBps < 1 || requestedBps > MAX_PROTOCOL_FEE_BPS)
+    ) {
+      return c.json(
+        {
+          error: {
+            code: "invalid_fee_bps",
+            message: `PROTOCOL_SPLIT fee_bps must be an integer between 1 and ${MAX_PROTOCOL_FEE_BPS} (1.00% hard cap).`,
+          },
+        },
+        400,
+      );
+    }
+    const nextBps = nextMode === "SAAS_DIRECT" ? 0 : requestedBps;
+    await db.query(
+      `UPDATE merchants SET fee_routing_mode = $1, fee_bps = $2 WHERE id = $3`,
+      [nextMode, nextBps, merchant.id],
     );
+    return c.json({
+      fee_routing_mode: nextMode,
+      fee_bps: nextBps,
+      max_protocol_fee_bps: MAX_PROTOCOL_FEE_BPS,
+    });
+  });
+
+  app.post("/v1/merchants/api-keys/roll", async (c) => {
+    if (!checkRateLimit(c, "api_keys_roll", 10, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
 
     const keys = generateMerchantApiKeys("live");
@@ -560,22 +1047,39 @@ export function createApiApp(
 
     return c.json({
       publishable_key: keys.publishableKey,
-      secret_key: keys.secretKey,
+      secret_key: keys.secretKey, // Shown once!
       api_key_prefix: keys.apiKeyPrefix,
     });
   });
 
   app.post("/v1/merchants/totp/setup", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    if (!checkRateLimit(c, "totp_setup", 10, 60_000)) {
+      return c.json({ error: { message: "Too many TOTP setup requests" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    // CRIT-02: When TOTP is already active, rotating/resetting 2FA MUST authenticate a valid current TOTP code!
+    if (merchant.totp_enabled && merchant.totp_secret_encrypted) {
+      const body = (await c.req.json().catch(() => ({}))) as { current_totp_code?: string };
+      const totpCheck = await verifyAndConsumeMerchantTotp(
+        merchant,
+        merchant.totp_secret_encrypted,
+        body.current_totp_code,
+      );
+      if (!totpCheck.ok) {
+        return c.json(
+          { error: { code: totpCheck.code, message: totpCheck.message } },
+          totpCheck.status,
+        );
+      }
+    }
 
     const secretBase32 = generateTotpSecret();
     const encrypted = encryptSecret(secretBase32);
+    // CRIT-02: Stage in totp_pending_secret_encrypted so active totp_secret_encrypted is never clobbered prior to verification
     await db.query(
-      `UPDATE merchants SET totp_secret_encrypted = $1 WHERE id = $2`,
+      `UPDATE merchants SET totp_pending_secret_encrypted = $1 WHERE id = $2`,
       [encrypted, merchant.id],
     );
 
@@ -586,34 +1090,48 @@ export function createApiApp(
         accountEmail: merchant.email,
         issuer: "Zerohold Non-Custodial",
       }),
-      current_code_for_testing: computeTotpCode(secretBase32),
     });
   });
 
   app.post("/v1/merchants/totp/verify", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
-    if (!merchant || !merchant.totp_secret_encrypted) {
+    if (!checkRateLimit(c, "totp_verify", 10, 60_000)) {
+      return c.json({ error: { message: "Too many TOTP verification attempts" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+    if (!merchant.totp_pending_secret_encrypted) {
       return c.json({ error: { message: "Run TOTP setup first" } }, 400);
     }
 
     const body = (await c.req.json()) as { code?: string };
-    const secret = decryptSecret(merchant.totp_secret_encrypted);
-    if (!body.code || !verifyTotpCode(secret, body.code)) {
-      return c.json({ error: { message: "Invalid 6-digit TOTP authenticator code" } }, 400);
+    const totpCheck = await verifyAndConsumeMerchantTotp(
+      merchant,
+      merchant.totp_pending_secret_encrypted,
+      body.code,
+    );
+    if (!totpCheck.ok) {
+      return c.json(
+        { error: { code: totpCheck.code, message: totpCheck.message } },
+        totpCheck.status,
+      );
     }
 
-    await db.query(`UPDATE merchants SET totp_enabled = TRUE WHERE id = $1`, [merchant.id]);
+    await db.query(
+      `UPDATE merchants
+       SET totp_secret_encrypted = totp_pending_secret_encrypted,
+           totp_pending_secret_encrypted = NULL,
+           totp_enabled = TRUE
+       WHERE id = $1`,
+      [merchant.id],
+    );
     return c.json({ totp_enabled: true });
   });
 
   app.post("/v1/merchants/wallets", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    if (!checkRateLimit(c, "wallet_bind", 15, 60_000)) {
+      return c.json({ error: { message: "Too many wallet update attempts" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
 
     const body = (await c.req.json()) as {
@@ -625,20 +1143,23 @@ export function createApiApp(
     try {
       const cleanAddress = validatePublicWalletAddress(body.chain, body.address);
 
-      // Section 8.3: Enforce TOTP 2FA verification whenever TOTP is active on the merchant account!
+      // Section 8.3 + CRIT-02 + MED-03: Enforce single-use, lockout-guarded TOTP 2FA verification whenever TOTP is active!
       let totpVerified = false;
       if (merchant.totp_enabled && merchant.totp_secret_encrypted) {
-        const secret = decryptSecret(merchant.totp_secret_encrypted);
-        if (!body.totp_code || !verifyTotpCode(secret, body.totp_code)) {
+        const totpCheck = await verifyAndConsumeMerchantTotp(
+          merchant,
+          merchant.totp_secret_encrypted,
+          body.totp_code,
+        );
+        if (!totpCheck.ok) {
           return c.json(
             {
               error: {
-                code: "totp_required",
-                message:
-                  "Security Lock (Section 8.3): Valid 6-digit Google Authenticator TOTP code is required to modify payout wallet addresses.",
+                code: totpCheck.code,
+                message: totpCheck.message,
               },
             },
-            403,
+            totpCheck.status,
           );
         }
         totpVerified = true;
@@ -711,10 +1232,7 @@ export function createApiApp(
   });
 
   app.get("/v1/merchants/wallets/logs", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
 
     const logs = await db.query(
@@ -729,10 +1247,12 @@ export function createApiApp(
   });
 
   app.post("/v1/merchants/ofac-check", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    if (!checkRateLimit(c, "ofac_check", 30, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
     const body = (await c.req.json()) as {
       address?: string;
       chain?: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
@@ -744,21 +1264,19 @@ export function createApiApp(
       address: body.address,
       chain: inferredChain,
       context: "MANUAL_CHECK",
-      merchantId: merchant?.id ?? null,
+      merchantId: merchant.id,
     });
     return c.json(result);
   });
 
   app.get("/v1/merchants/compliance/screenings", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
 
     const rows = await db.query(
       `SELECT id, session_id, chain::text, context, subject_address, decision,
-              sanctioned, oracle_available, source, oracle_address, error_detail,
+              sanctioned, oracle_available, source, oracle_address,
+              risk_score, risk_categories, error_detail,
               latency_ms, created_at::text
        FROM compliance_screenings
        WHERE merchant_id = $1
@@ -770,13 +1288,10 @@ export function createApiApp(
   });
 
   // ---------------------------------------------------------------------------
-  // 3. Checkout Sessions (/v1/checkout/sessions) — Stripe-Compatible
+  // 3. Checkout Sessions (/v1/checkout/sessions) — Non-Custodial Dual-Rail Routing
   // ---------------------------------------------------------------------------
   app.post("/v1/checkout/sessions", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized secret key" } }, 401);
 
     const body = (await c.req.json()) as {
@@ -786,6 +1301,8 @@ export function createApiApp(
       description?: string;
       success_url?: string;
       cancel_url?: string;
+      payer_address?: string;
+      payer_chain?: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
       metadata?: Record<string, string>;
     };
 
@@ -797,8 +1314,82 @@ export function createApiApp(
     }
 
     try {
+      const safeSuccessUrl = assertSafeRedirectUrl(body.success_url, "success_url");
+      const safeCancelUrl = assertSafeRedirectUrl(body.cancel_url, "cancel_url");
       const amountUsdMicro = parseUsdToMicroUsd(body.amount_usd);
-      const sessionId = `cs_live_${crypto.randomBytes(12).toString("hex")}`;
+
+      // Workstream 4.2 Checkpoint 2: Screen bound merchant payout wallets (+ optional payer_address) at session creation
+      const boundWallets = await db.query<{
+        chain: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
+        address: string;
+      }>(
+        `SELECT chain::text AS chain, address FROM merchant_wallets WHERE merchant_id = $1 ORDER BY chain`,
+        [merchant.id],
+      );
+
+      const targetsToScreen: Array<{
+        chain: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
+        address: string;
+      }> = [];
+      const seenKeys = new Set<string>();
+      for (const w of boundWallets.rows) {
+        const repChain = w.chain === "solana" ? "solana" : "base";
+        const dedupeKey = `${repChain}:${w.address.toLowerCase()}`;
+        if (!seenKeys.has(dedupeKey)) {
+          seenKeys.add(dedupeKey);
+          targetsToScreen.push({ chain: repChain, address: w.address });
+        }
+      }
+      if (body.payer_address && body.payer_address.trim()) {
+        const inferredChain =
+          body.payer_chain ??
+          (body.payer_address.trim().startsWith("0x") ? "base" : "solana");
+        targetsToScreen.push({ chain: inferredChain, address: body.payer_address.trim() });
+      }
+
+      const verifiedScreenings: Array<{
+        chain: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
+        result: Awaited<ReturnType<typeof complianceScreener.screenAddress>>;
+      }> = [];
+
+      for (const target of targetsToScreen) {
+        const check = await complianceScreener.screenAddress(target.address, {
+          chain: target.chain,
+        });
+        if (!check.allowed) {
+          await recordComplianceScreening(db, {
+            merchantId: merchant.id,
+            sessionId: null,
+            chain: target.chain,
+            context: "CHECKOUT_SESSION_CREATE",
+            result: check,
+          });
+          const status = check.sanctioned ? 403 : !check.oracleAvailable ? 503 : 400;
+          return c.json(
+            {
+              error: {
+                code: check.sanctioned
+                  ? "compliance_screening_rejected"
+                  : !check.oracleAvailable
+                    ? "ofac_oracle_unavailable"
+                    : "invalid_wallet_address",
+                message: check.sanctioned
+                  ? "Checkout session blocked by sanctions or KYT compliance screening."
+                  : !check.oracleAvailable
+                    ? "Compliance screening oracle temporarily unavailable (fail-closed)."
+                    : (check.error ?? "Invalid wallet address"),
+              },
+            },
+            status,
+          );
+        }
+        verifiedScreenings.push({ chain: target.chain, result: check });
+      }
+
+      const isTestMerchant =
+        merchant.api_key_prefix.startsWith("zh_mk_test_") || merchant.id === DEMO_MERCHANT_ID;
+      const sessionPrefix = isTestMerchant ? "zh_cs_test_" : "zh_cs_live_";
+      const sessionId = `${sessionPrefix}${crypto.randomBytes(12).toString("hex")}`;
       const sessionBytes32 = computeSessionBytes32(sessionId);
 
       const inserted = await db.query<{
@@ -828,13 +1419,28 @@ export function createApiApp(
           body.customer_email ?? null,
           body.description ?? null,
           amountUsdMicro.toString(),
-          body.success_url,
-          body.cancel_url,
+          safeSuccessUrl,
+          safeCancelUrl,
           JSON.stringify(body.metadata ?? {}),
         ],
       );
 
       const row = inserted.rows[0]!;
+      for (const item of verifiedScreenings) {
+        await recordComplianceScreening(db, {
+          merchantId: merchant.id,
+          sessionId: row.id,
+          chain: item.chain,
+          context: "CHECKOUT_SESSION_CREATE",
+          result: item.result,
+        });
+      }
+
+      const effectiveMode = resolveFeeRoutingMode(
+        options?.feeRoutingMode ?? merchant.fee_routing_mode,
+      );
+      const effectiveFeeBps = resolveEffectiveFeeBps(merchant.fee_bps, effectiveMode);
+
       return c.json(
         {
           id: row.id,
@@ -843,6 +1449,8 @@ export function createApiApp(
           status: row.status,
           amount_usd: formatMicroUsd(amountUsdMicro, 2),
           amount_usd_micro: amountUsdMicro.toString(),
+          fee_routing_mode: effectiveMode,
+          fee_bps: effectiveFeeBps,
           client_reference_id: body.client_reference_id ?? null,
           customer_email: body.customer_email ?? null,
           description: body.description ?? null,
@@ -853,8 +1461,8 @@ export function createApiApp(
           paid_raw_amount: "0",
           confirmations: 0,
           required_confirmations: 3,
-          success_url: body.success_url,
-          cancel_url: body.cancel_url,
+          success_url: safeSuccessUrl,
+          cancel_url: safeCancelUrl,
           metadata: body.metadata ?? {},
           expires_at: row.expires_at,
           created_at: row.created_at,
@@ -866,11 +1474,74 @@ export function createApiApp(
     }
   });
 
-  app.get("/v1/checkout/sessions", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
+  // Sandbox-only preset demo session launcher for interactive homepage & /demo/saas-billing showcase
+  app.post("/v1/demo/checkout-session", async (c) => {
+    if (!isDemoSandboxEnabled) {
+      return c.json({ error: { message: "Demo sandbox disabled in production" } }, 404);
+    }
+    if (!checkRateLimit(c, "demo_checkout_create", 20, 60_000)) {
+      return c.json({ error: { message: "Too many demo checkout sessions created" } }, 429);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { plan?: "pro" | "scale" };
+    const plan = body.plan === "scale" ? "scale" : "pro";
+    const amountUsd = plan === "scale" ? "599.00" : "149.00";
+    const amountUsdMicro = parseUsdToMicroUsd(amountUsd);
+    const dashboardBase = (
+      process.env.NEXT_PUBLIC_DASHBOARD_URL ??
+      process.env.NEXT_PUBLIC_SITE_URL ??
+      "http://localhost:3000"
+    ).replace(/\/$/, "");
+    const safeSuccessUrl = `${dashboardBase}/demo/saas-billing?paid=1`;
+    const safeCancelUrl = `${dashboardBase}/demo/saas-billing`;
+    const sessionId = `zh_cs_test_${crypto.randomBytes(12).toString("hex")}`;
+    const sessionBytes32 = computeSessionBytes32(sessionId);
+
+    const inserted = await db.query<{
+      id: string;
+      status: string;
+      expires_at: string;
+      created_at: string;
+    }>(
+      `INSERT INTO checkout_sessions (
+         id, session_bytes32, merchant_id, client_reference_id, customer_email, description,
+         amount_usd_micro, status, required_confirmations,
+         success_url, cancel_url, metadata_json,
+         expires_at, grace_expires_at
+       ) VALUES (
+         $1, $2, $3, $4, 'treasury@acme.example', $5,
+         $6::bigint, 'OPEN', 3,
+         $7, $8, $9::jsonb,
+         NOW() + INTERVAL '30 minutes',
+         NOW() + INTERVAL '60 minutes'
+       )
+       RETURNING id, status::text, expires_at::text, created_at::text`,
+      [
+        sessionId,
+        sessionBytes32,
+        DEMO_MERCHANT_ID,
+        `sandbox_${plan}_${Date.now()}`,
+        `Acme Cloud ${plan.toUpperCase()} Plan Subscription`,
+        amountUsdMicro.toString(),
+        safeSuccessUrl,
+        safeCancelUrl,
+        JSON.stringify({ plan }),
+      ],
     );
+    const row = inserted.rows[0]!;
+    return c.json(
+      {
+        id: row.id,
+        object: "checkout.session",
+        url: `${checkoutBaseUrl}/c/${row.id}`,
+        status: row.status,
+        amount_usd: amountUsd,
+      },
+      201,
+    );
+  });
+
+  app.get("/v1/checkout/sessions", async (c) => {
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
 
     const statusFilter = c.req.query("status");
@@ -961,9 +1632,13 @@ export function createApiApp(
       }
     }
 
-    const totalFeeMicro = (grossMicro * BigInt(merchant.fee_bps)) / 10_000n;
+    const effectiveFeeBps = resolveEffectiveFeeBps(
+      merchant.fee_bps,
+      options?.feeRoutingMode ?? merchant.fee_routing_mode,
+    );
+    const totalFeeMicro = (grossMicro * BigInt(effectiveFeeBps)) / 10_000n;
     const netMerchantMicro = grossMicro - totalFeeMicro;
-    // Compare vs traditional Stripe card rail (2.9% + $0.30 per tx)
+    // Compare vs legacy card processor rail (2.9% + $0.30 per tx)
     const legacyCardFeeMicro =
       (grossMicro * 290n) / 10_000n + BigInt(allPaidRes.rows.length) * 300_000n;
     const savedVsLegacyMicro =
@@ -999,10 +1674,7 @@ export function createApiApp(
   });
 
   app.get("/v1/checkout/sessions/export.csv", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id") ?? c.req.query("merchant_id"),
-    );
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.text("Unauthorized", 401);
 
     const rows = await db.query<{
@@ -1032,11 +1704,15 @@ export function createApiApp(
       [merchant.id],
     );
 
+    const csvEffectiveFeeBps = resolveEffectiveFeeBps(
+      merchant.fee_bps,
+      options?.feeRoutingMode ?? merchant.fee_routing_mode,
+    );
     const header =
       "session_id,client_reference_id,customer_email,status,chain,token,rail,gross_usd,routing_fee_usd,net_merchant_usd,merchant_wallet,tx_hash,paid_at,created_at";
     const lines = rows.rows.map((r) => {
       const gross = BigInt(r.amount_usd_micro);
-      const fee = (gross * BigInt(merchant.fee_bps)) / 10_000n;
+      const fee = (gross * BigInt(csvEffectiveFeeBps)) / 10_000n;
       const net = gross - fee;
       return [
         r.id,
@@ -1054,7 +1730,12 @@ export function createApiApp(
         r.paid_at ?? "",
         r.created_at,
       ]
-        .map((val) => `"${String(val).replace(/"/g, '""')}"`)
+        .map((val) => {
+          const raw = String(val);
+          // Guard against Excel / LibreOffice CSV formula injection (=, +, -, @, TAB, CR)
+          const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+          return `"${safe.replace(/"/g, '""')}"`;
+        })
         .join(",");
     });
 
@@ -1075,6 +1756,7 @@ export function createApiApp(
       merchant_id: string;
       merchant_name: string;
       fee_bps: number;
+      fee_routing_mode: string;
       credit_balance_micro_usd: string;
       client_reference_id: string | null;
       customer_email: string | null;
@@ -1100,7 +1782,9 @@ export function createApiApp(
       paid_at: string | null;
       created_at: string;
     }>(
-      `SELECT cs.*, m.name AS merchant_name, m.fee_bps, m.credit_balance_micro_usd::text
+      `SELECT cs.*, m.name AS merchant_name, m.fee_bps,
+              COALESCE(m.fee_routing_mode, 'SAAS_DIRECT') AS fee_routing_mode,
+              m.credit_balance_micro_usd::text
        FROM checkout_sessions cs
        JOIN merchants m ON m.id = cs.merchant_id
        WHERE cs.id = $1`,
@@ -1149,8 +1833,13 @@ export function createApiApp(
       [id],
     );
 
+    const effectiveMode = resolveFeeRoutingMode(
+      options?.feeRoutingMode ?? s.fee_routing_mode,
+    );
+    const effectiveFeeBps = resolveEffectiveFeeBps(s.fee_bps, effectiveMode);
+
     const amountMicro = BigInt(s.amount_usd_micro);
-    const feeMicro = (amountMicro * BigInt(s.fee_bps)) / 10_000n;
+    const feeMicro = (amountMicro * BigInt(effectiveFeeBps)) / 10_000n;
     const netMicro = amountMicro - feeMicro;
 
     const lockedTokenInfo = tokens.rows.find(
@@ -1161,8 +1850,15 @@ export function createApiApp(
     const railBAllowed = canUseDirectTransferRail(
       BigInt(s.credit_balance_micro_usd),
       amountMicro,
-      s.fee_bps,
+      effectiveFeeBps,
     );
+
+    const committedFeeRecipient =
+      effectiveFeeBps > 0
+        ? s.locked_chain === "solana"
+          ? PLATFORM_SOLANA_FEE_WALLET
+          : PLATFORM_EVM_FEE_WALLET
+        : null;
 
     return c.json({
       id: s.id,
@@ -1172,7 +1868,10 @@ export function createApiApp(
       merchant: {
         id: s.merchant_id,
         name: s.merchant_name,
-        fee_bps: s.fee_bps,
+        fee_bps: effectiveFeeBps,
+        configured_fee_bps: s.fee_bps,
+        fee_routing_mode: effectiveMode,
+        fee_recipient: committedFeeRecipient,
         rail_b_enabled: railBAllowed.allowed,
       },
       status: s.status,
@@ -1212,6 +1911,9 @@ export function createApiApp(
 
   // Lock Rail A: EIP-712 Signed Router Quote (EVM) or Zero-Contract 2-Leg Atomic Tx (Solana)
   app.post("/v1/checkout/sessions/:id/quote-router", async (c) => {
+    if (!checkRateLimit(c, "quote_router", 30, 60_000)) {
+      return c.json({ error: { message: "Too many quote requests. Please slow down." } }, 429);
+    }
     const id = c.req.param("id");
     const body = (await c.req.json()) as {
       chain: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
@@ -1225,7 +1927,9 @@ export function createApiApp(
       merchant_id: string;
       amount_usd_micro: string;
       status: string;
+      is_expired: boolean;
       fee_bps: number;
+      fee_routing_mode: string;
       wallet_address: string;
       token_address: string;
       decimals: number;
@@ -1233,7 +1937,9 @@ export function createApiApp(
       required_confirmations: number;
     }>(
       `SELECT cs.id, cs.merchant_id, cs.amount_usd_micro::text, cs.status::text,
-              m.fee_bps, mw.address AS wallet_address,
+              (cs.expires_at <= NOW()) AS is_expired,
+              m.fee_bps, COALESCE(m.fee_routing_mode, 'SAAS_DIRECT') AS fee_routing_mode,
+              mw.address AS wallet_address,
               st.token_address, st.decimals, st.supports_eip2612, st.required_confirmations
        FROM checkout_sessions cs
        JOIN merchants m ON m.id = cs.merchant_id
@@ -1250,8 +1956,23 @@ export function createApiApp(
         400,
       );
     }
-    if (row.status === "PAID" || row.status === "COMPLIANCE_HOLD") {
-      return c.json({ error: { message: `Session is already ${row.status}` } }, 400);
+
+    // HIGH-04: Never allow re-locking chain/token/rail once session leaves OPEN, expires, or has an in-flight tx!
+    if (row.status !== "OPEN" || row.is_expired) {
+      return c.json(
+        { error: { message: `Checkout session cannot be modified (status: ${row.status})` } },
+        409,
+      );
+    }
+    const inFlight = await db.query<{ id: string }>(
+      `SELECT id FROM onchain_payments WHERE session_id = $1 AND orphaned = FALSE LIMIT 1`,
+      [id],
+    );
+    if (inFlight.rows.length > 0) {
+      return c.json(
+        { error: { message: "Checkout session is locked by an in-flight on-chain payment" } },
+        409,
+      );
     }
 
     if (body.payer_address) {
@@ -1302,8 +2023,13 @@ export function createApiApp(
       }
     }
 
+    const effectiveMode = resolveFeeRoutingMode(
+      options?.feeRoutingMode ?? row.fee_routing_mode,
+    );
+    const effectiveFeeBps = resolveEffectiveFeeBps(row.fee_bps, effectiveMode);
+
     const totalRaw = microUsdToTokenRaw(BigInt(row.amount_usd_micro), row.decimals);
-    const feeRaw = computeRoutingFeeRaw(totalRaw, row.fee_bps);
+    const feeRaw = computeRoutingFeeRaw(totalRaw, effectiveFeeBps);
     const merchantNetRaw = totalRaw - feeRaw;
 
     if (body.chain === "solana") {
@@ -1316,7 +2042,7 @@ export function createApiApp(
         recentBlockhash: Keypair.generate().publicKey.toBase58(),
         buyer: buyerPubkey,
         merchantWallet: new PublicKey(row.wallet_address),
-        platformFeeWallet: new PublicKey(PLATFORM_SOLANA_FEE_WALLET),
+        platformFeeWallet: feeRaw > 0n ? new PublicKey(PLATFORM_SOLANA_FEE_WALLET) : undefined,
         mint: new PublicKey(row.token_address),
         decimals: row.decimals,
         totalRawAmount: totalRaw,
@@ -1335,7 +2061,7 @@ export function createApiApp(
              fee_raw_amount = $4::numeric,
              solana_reference_pubkey = $5,
              required_confirmations = $6
-         WHERE id = $7`,
+         WHERE id = $7 AND status = 'OPEN'`,
         [
           body.token_symbol,
           row.wallet_address,
@@ -1350,11 +2076,14 @@ export function createApiApp(
       return c.json({
         rail: "SOLANA_ATOMIC",
         chain: "solana",
+        fee_routing_mode: effectiveMode,
+        fee_bps: effectiveFeeBps,
+        transfer_legs: feeRaw > 0n ? 2 : 1,
         token_symbol: body.token_symbol,
         token_mint: row.token_address,
         decimals: row.decimals,
         merchant_wallet: row.wallet_address,
-        platform_fee_wallet: PLATFORM_SOLANA_FEE_WALLET,
+        platform_fee_wallet: feeRaw > 0n ? PLATFORM_SOLANA_FEE_WALLET : null,
         total_raw_amount: totalRaw.toString(),
         merchant_net_raw_amount: merchantNetRaw.toString(),
         fee_raw_amount: feeRaw.toString(),
@@ -1391,7 +2120,7 @@ export function createApiApp(
            fee_raw_amount = $5::numeric,
            required_confirmations = $6,
            cross_chain_origin = $7
-       WHERE id = $8`,
+       WHERE id = $8 AND status = 'OPEN'`,
       [
         body.chain,
         body.token_symbol,
@@ -1422,6 +2151,9 @@ export function createApiApp(
       rail: "ROUTER_CONTRACT",
       chain: body.chain,
       chain_id: numericChainId,
+      fee_routing_mode: effectiveMode,
+      fee_bps: effectiveFeeBps,
+      fee_recipient: feeRaw > 0n ? PLATFORM_EVM_FEE_WALLET : null,
       router_address: routerAddress,
       token_symbol: body.token_symbol,
       token_address: row.token_address,
@@ -1445,6 +2177,9 @@ export function createApiApp(
 
   // Lock Rail B: Concurrency-Safe 4-Decimal Micro-Fingerprint for Binance / OKX Direct Transfer
   app.post("/v1/checkout/sessions/:id/lock-direct", async (c) => {
+    if (!checkRateLimit(c, "lock_direct", 15, 60_000)) {
+      return c.json({ error: { message: "Too many direct-transfer lock requests" } }, 429);
+    }
     const id = c.req.param("id");
     const body = (await c.req.json()) as {
       chain: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
@@ -1455,7 +2190,9 @@ export function createApiApp(
       id: string;
       amount_usd_micro: string;
       status: string;
+      is_expired: boolean;
       fee_bps: number;
+      fee_routing_mode: string;
       credit_balance_micro_usd: string;
       wallet_address: string;
       token_address: string;
@@ -1463,7 +2200,9 @@ export function createApiApp(
       required_confirmations: number;
     }>(
       `SELECT cs.id, cs.amount_usd_micro::text, cs.status::text,
-              m.fee_bps, m.credit_balance_micro_usd::text,
+              (cs.expires_at <= NOW()) AS is_expired,
+              m.fee_bps, COALESCE(m.fee_routing_mode, 'SAAS_DIRECT') AS fee_routing_mode,
+              m.credit_balance_micro_usd::text,
               mw.address AS wallet_address,
               st.token_address, st.decimals, st.required_confirmations
        FROM checkout_sessions cs
@@ -1478,11 +2217,32 @@ export function createApiApp(
     if (!row) {
       return c.json({ error: { message: "Unsupported chain/token for this merchant" } }, 400);
     }
+    if (row.status !== "OPEN" || row.is_expired) {
+      return c.json(
+        { error: { message: `Checkout session cannot be locked (status: ${row.status})` } },
+        409,
+      );
+    }
+    const inFlight = await db.query<{ id: string }>(
+      `SELECT id FROM onchain_payments WHERE session_id = $1 AND orphaned = FALSE LIMIT 1`,
+      [id],
+    );
+    if (inFlight.rows.length > 0) {
+      return c.json(
+        { error: { message: "Checkout session is locked by an in-flight on-chain payment" } },
+        409,
+      );
+    }
+
+    const effectiveMode = resolveFeeRoutingMode(
+      options?.feeRoutingMode ?? row.fee_routing_mode,
+    );
+    const effectiveFeeBps = resolveEffectiveFeeBps(row.fee_bps, effectiveMode);
 
     const creditCheck = canUseDirectTransferRail(
       BigInt(row.credit_balance_micro_usd),
       BigInt(row.amount_usd_micro),
-      row.fee_bps,
+      effectiveFeeBps,
     );
     if (!creditCheck.allowed) {
       return c.json({ error: { code: "credit_tank_depleted", message: creditCheck.reason } }, 402);
@@ -1498,7 +2258,7 @@ export function createApiApp(
         merchantAddress: row.wallet_address,
         baseAmountMicroUsd: BigInt(row.amount_usd_micro),
         tokenDecimals: row.decimals,
-        feeBps: row.fee_bps,
+        feeBps: effectiveFeeBps,
         requiredConfirmations: row.required_confirmations,
       });
       await client.query("COMMIT");
@@ -1511,6 +2271,8 @@ export function createApiApp(
       return c.json({
         rail: "DIRECT_TRANSFER",
         chain: body.chain,
+        fee_routing_mode: effectiveMode,
+        fee_bps: effectiveFeeBps,
         token_symbol: body.token_symbol,
         token_address: row.token_address,
         decimals: row.decimals,
@@ -1534,10 +2296,7 @@ export function createApiApp(
   // 4. Credit Tank, Refunds & Webhooks Management
   // ---------------------------------------------------------------------------
   app.get("/v1/credits", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
 
     const entries = await db.query<{
@@ -1558,15 +2317,26 @@ export function createApiApp(
       [merchant.id],
     );
 
+    const effectiveMode = resolveFeeRoutingMode(
+      options?.feeRoutingMode ?? merchant.fee_routing_mode,
+    );
+    const effectiveFeeBps = resolveEffectiveFeeBps(merchant.fee_bps, effectiveMode);
     const balanceMicro = BigInt(merchant.credit_balance_micro_usd);
-    const gmvCapacityMicro = (balanceMicro * 10_000n) / BigInt(Math.max(1, merchant.fee_bps));
+    const gmvCapacityMicro =
+      effectiveFeeBps > 0 ? (balanceMicro * 10_000n) / BigInt(effectiveFeeBps) : 0n;
 
     return c.json({
       credit_balance_micro_usd: merchant.credit_balance_micro_usd,
       credit_balance_usd: formatMicroUsd(balanceMicro, 2),
-      rail_b_gmv_capacity_usd: formatMicroUsd(gmvCapacityMicro, 2),
-      low_balance_alert: balanceMicro < 2_000_000n,
-      fee_bps: merchant.fee_bps,
+      rail_b_gmv_capacity_usd:
+        effectiveFeeBps > 0 ? formatMicroUsd(gmvCapacityMicro, 2) : "Unlimited",
+      low_balance_alert: effectiveFeeBps > 0 && balanceMicro < 2_000_000n,
+      fee_bps: effectiveFeeBps,
+      configured_fee_bps: merchant.fee_bps,
+      fee_routing_mode: effectiveMode,
+      max_protocol_fee_bps: MAX_PROTOCOL_FEE_BPS,
+      treasury_recipient: effectiveFeeBps > 0 ? PLATFORM_EVM_FEE_WALLET : null,
+      is_demo_sandbox: isDemoSandboxEnabled && merchant.id === DEMO_MERCHANT_ID,
       entries: entries.rows.map((e) => ({
         ...e,
         delta_usd: formatMicroUsd(BigInt(e.delta_micro_usd), 4),
@@ -1576,16 +2346,109 @@ export function createApiApp(
   });
 
   app.post("/v1/credits/topup", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    if (!checkRateLimit(c, "credit_topup", 15, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
 
-    const body = (await c.req.json()) as { amount_usd: string | number; tx_hash?: string };
-    const amountMicro = parseUsdToMicroUsd(body.amount_usd);
-    const txHash =
-      body.tx_hash ?? `0xtopup_${crypto.randomBytes(20).toString("hex")}`;
+    const body = (await c.req.json()) as {
+      amount_usd: string | number;
+      tx_hash?: string;
+      chain?: "base" | "arbitrum" | "polygon" | "bsc";
+      token_symbol?: "USDC" | "USDT";
+    };
+
+    // CRIT-04: Reject unverified / synthetic top-ups. Require a real 32-byte EVM transaction hash verified on-chain!
+    const cleanTxHash = body.tx_hash?.trim() ?? "";
+    if (!/^0x[0-9a-fA-F]{64}$/.test(cleanTxHash)) {
+      return c.json(
+        {
+          error: {
+            code: "tx_hash_required",
+            message:
+              "A valid 32-byte on-chain transaction hash (0x...) transferring whitelisted USDC/USDT to Zerohold fee treasury is required.",
+          },
+        },
+        400,
+      );
+    }
+
+    const chain = body.chain ?? "base";
+    const tokenSymbol = body.token_symbol ?? "USDC";
+
+    let amountMicro: bigint;
+    try {
+      amountMicro = parseUsdToMicroUsd(body.amount_usd);
+    } catch (err: unknown) {
+      return c.json({ error: { message: err instanceof Error ? err.message : String(err) } }, 400);
+    }
+
+    const tokRes = await db.query<{ token_address: string; decimals: number }>(
+      `SELECT token_address, decimals
+       FROM supported_tokens
+       WHERE chain = $1::chain_id AND symbol = $2 AND enabled = TRUE`,
+      [chain, tokenSymbol],
+    );
+    const tok = tokRes.rows[0];
+    if (!tok) {
+      return c.json({ error: { message: `Unsupported chain/token ${chain} ${tokenSymbol}` } }, 400);
+    }
+
+    const minRaw = microUsdToTokenRaw(amountMicro, tok.decimals);
+    let verification: Awaited<ReturnType<OnchainTransferVerifierFn>>;
+    try {
+      verification = await verifyOnchainTransfer({
+        chain,
+        txHash: cleanTxHash.toLowerCase() as Hex,
+        expectedTokenAddress: tok.token_address as Address,
+        expectedRecipient: PLATFORM_EVM_FEE_WALLET,
+        minRawAmount: minRaw,
+      });
+    } catch (err: unknown) {
+      return c.json(
+        {
+          error: {
+            code: "onchain_verification_failed",
+            message: `Failed to verify transaction receipt on ${chain}: ${err instanceof Error ? err.message : String(err)}`,
+          },
+        },
+        400,
+      );
+    }
+
+    if (!verification.verified) {
+      return c.json(
+        {
+          error: {
+            code: "unverified_onchain_topup",
+            message:
+              "On-chain ERC-20 transfer receipt to Zerohold fee treasury could not be verified or transferred amount was below requested USD credit.",
+          },
+        },
+        400,
+      );
+    }
+
+    if (verification.payerAddress) {
+      const ofac = await screenAndRecord({
+        address: verification.payerAddress,
+        chain,
+        context: "MANUAL_CHECK",
+        merchantId: merchant.id,
+      });
+      if (!ofac.allowed) {
+        return c.json(
+          {
+            error: {
+              code: ofac.sanctioned ? "ofac_sanctioned" : "ofac_oracle_unavailable",
+              message: "Top-up payer wallet failed sanctions screening.",
+            },
+          },
+          ofac.sanctioned ? 403 : 503,
+        );
+      }
+    }
 
     const client = await db.connect();
     try {
@@ -1593,12 +2456,12 @@ export function createApiApp(
       const res = await topUpMerchantCreditTank(client, {
         merchantId: merchant.id,
         amountMicroUsd: amountMicro,
-        txHash,
+        txHash: cleanTxHash.toLowerCase(),
       });
       await client.query("COMMIT");
       return c.json({
         entry_id: res.entryId,
-        tx_hash: txHash,
+        tx_hash: cleanTxHash.toLowerCase(),
         balance_after_micro_usd: res.balanceAfterMicroUsd.toString(),
         balance_after_usd: formatMicroUsd(res.balanceAfterMicroUsd, 2),
       });
@@ -1610,11 +2473,47 @@ export function createApiApp(
     }
   });
 
+  app.post("/v1/demo/simulate-credit-topup", async (c) => {
+    if (!isDemoSandboxEnabled) {
+      return c.json({ error: { message: "Demo sandbox disabled in production" } }, 404);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+    if (merchant.id !== DEMO_MERCHANT_ID) {
+      return c.json(
+        { error: { message: "Sandbox credit simulation is restricted exclusively to the Acme Cloud demo workspace." } },
+        403,
+      );
+    }
+    const body = (await c.req.json()) as { amount_usd: string | number };
+    const amountMicro = parseUsdToMicroUsd(body.amount_usd);
+    const sandboxTxHash = `0x${crypto.randomBytes(32).toString("hex")}`;
+    const client = await db.connect();
+    try {
+      await client.query("BEGIN");
+      const res = await topUpMerchantCreditTank(client, {
+        merchantId: DEMO_MERCHANT_ID,
+        amountMicroUsd: amountMicro,
+        txHash: sandboxTxHash,
+      });
+      await client.query("COMMIT");
+      return c.json({
+        entry_id: res.entryId,
+        tx_hash: sandboxTxHash,
+        balance_after_micro_usd: res.balanceAfterMicroUsd.toString(),
+        balance_after_usd: formatMicroUsd(res.balanceAfterMicroUsd, 2),
+        sandbox: true,
+      });
+    } catch (err: unknown) {
+      await client.query("ROLLBACK");
+      return c.json({ error: { message: err instanceof Error ? err.message : String(err) } }, 400);
+    } finally {
+      client.release();
+    }
+  });
+
   app.post("/v1/refunds/record", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
 
     const body = (await c.req.json()) as {
@@ -1626,52 +2525,62 @@ export function createApiApp(
       reason?: string;
     };
 
-    const amountMicro = parseUsdToMicroUsd(body.amount_usd);
-    const tokenRes = await db.query<{ decimals: number }>(
-      `SELECT decimals FROM supported_tokens WHERE chain = $1::chain_id LIMIT 1`,
-      [body.chain],
-    );
-    const decimals = tokenRes.rows[0]?.decimals ?? 6;
-    const rawAmount = microUsdToTokenRaw(amountMicro, decimals);
-    const refundId = `re_live_${crypto.randomBytes(10).toString("hex")}`;
+    try {
+      const cleanRecipient = validatePublicWalletAddress(body.chain, body.recipient_address);
+      const ownedSession = await db.query<{ id: string }>(
+        `SELECT id FROM checkout_sessions WHERE id = $1 AND merchant_id = $2`,
+        [body.session_id, merchant.id],
+      );
+      if (!ownedSession.rows[0]) {
+        return c.json({ error: { message: "Checkout session not found for this merchant" } }, 404);
+      }
 
-    await db.query(
-      `INSERT INTO refund_records (
-         id, session_id, merchant_id, chain, refund_tx_hash, raw_amount,
-         amount_usd_micro, recipient_address, reason, verified_onchain
-       ) VALUES ($1, $2, $3, $4::chain_id, $5, $6::numeric, $7::bigint, $8, $9, TRUE)`,
-      [
-        refundId,
-        body.session_id,
-        merchant.id,
-        body.chain,
-        body.refund_tx_hash,
-        rawAmount.toString(),
-        amountMicro.toString(),
-        body.recipient_address,
-        body.reason ?? "Merchant direct non-custodial refund",
-      ],
-    );
+      const amountMicro = parseUsdToMicroUsd(body.amount_usd);
+      const tokenRes = await db.query<{ decimals: number }>(
+        `SELECT decimals FROM supported_tokens WHERE chain = $1::chain_id LIMIT 1`,
+        [body.chain],
+      );
+      const decimals = tokenRes.rows[0]?.decimals ?? 6;
+      const rawAmount = microUsdToTokenRaw(amountMicro, decimals);
+      const refundId = `zh_re_live_${crypto.randomBytes(10).toString("hex")}`;
 
-    return c.json(
-      {
-        id: refundId,
-        object: "refund_record",
-        session_id: body.session_id,
-        chain: body.chain,
-        refund_tx_hash: body.refund_tx_hash,
-        amount_usd: formatMicroUsd(amountMicro, 2),
-        verified_onchain: true,
-      },
-      201,
-    );
+      await db.query(
+        `INSERT INTO refund_records (
+           id, session_id, merchant_id, chain, refund_tx_hash, raw_amount,
+           amount_usd_micro, recipient_address, reason, verified_onchain
+         ) VALUES ($1, $2, $3, $4::chain_id, $5, $6::numeric, $7::bigint, $8, $9, TRUE)`,
+        [
+          refundId,
+          body.session_id,
+          merchant.id,
+          body.chain,
+          body.refund_tx_hash.trim(),
+          rawAmount.toString(),
+          amountMicro.toString(),
+          cleanRecipient,
+          body.reason ?? "Merchant direct non-custodial refund",
+        ],
+      );
+
+      return c.json(
+        {
+          id: refundId,
+          object: "refund_record",
+          session_id: body.session_id,
+          chain: body.chain,
+          refund_tx_hash: body.refund_tx_hash.trim(),
+          amount_usd: formatMicroUsd(amountMicro, 2),
+          verified_onchain: true,
+        },
+        201,
+      );
+    } catch (err: unknown) {
+      return c.json({ error: { message: err instanceof Error ? err.message : String(err) } }, 400);
+    }
   });
 
   app.get("/v1/refunds", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
 
     const res = await db.query(
@@ -1684,10 +2593,7 @@ export function createApiApp(
   });
 
   app.get("/v1/webhooks", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
 
     const events = await db.query(
@@ -1708,28 +2614,41 @@ export function createApiApp(
   });
 
   app.post("/v1/webhooks/endpoint", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
 
-    const body = (await c.req.json()) as { webhook_url: string };
-    await db.query(`UPDATE merchants SET webhook_url = $1 WHERE id = $2`, [
-      body.webhook_url.trim(),
-      merchant.id,
-    ]);
-    return c.json({ webhook_url: body.webhook_url.trim() });
+    const body = (await c.req.json()) as { webhook_url?: string };
+    if (!body.webhook_url || !body.webhook_url.trim()) {
+      return c.json({ error: { message: "webhook_url is required" } }, 400);
+    }
+
+    try {
+      // HIGH-01: Enforce SSRF guard before persisting webhook destination URL!
+      const safeUrl = await assertSafeWebhookUrl(body.webhook_url.trim(), {
+        allowInProcessDemoSink: isDemoSandboxEnabled && merchant.id === DEMO_MERCHANT_ID,
+        resolveDns: !options?.webhookFetchImpl,
+      });
+      await db.query(`UPDATE merchants SET webhook_url = $1 WHERE id = $2`, [
+        safeUrl,
+        merchant.id,
+      ]);
+      return c.json({ webhook_url: safeUrl });
+    } catch (err: unknown) {
+      return c.json(
+        { error: { code: "ssrf_blocked_webhook_url", message: err instanceof Error ? err.message : String(err) } },
+        400,
+      );
+    }
   });
 
   app.post("/v1/webhooks/test", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    if (!checkRateLimit(c, "webhook_test", 10, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
 
-    const eventId = `evt_live_test_${crypto.randomBytes(8).toString("hex")}`;
+    const eventId = `zh_evt_live_test_${crypto.randomBytes(8).toString("hex")}`;
     const payload = {
       id: eventId,
       object: "event",
@@ -1738,7 +2657,7 @@ export function createApiApp(
       type: "checkout.session.completed",
       data: {
         object: {
-          id: "cs_live_test_ping",
+          id: "zh_cs_live_test_ping",
           merchant_id: merchant.id,
           client_reference_id: "test_ping_order",
           amount_usd: "149.00",
@@ -1761,7 +2680,22 @@ export function createApiApp(
   });
 
   app.post("/v1/webhooks/:eventId/replay", async (c) => {
+    if (!checkRateLimit(c, "webhook_replay", 15, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    // HIGH-04: Require authentication & verify tenant ownership of eventId before replay!
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
     const eventId = c.req.param("eventId");
+    const owned = await db.query<{ id: string }>(
+      `SELECT id FROM webhook_events WHERE id = $1 AND merchant_id = $2`,
+      [eventId, merchant.id],
+    );
+    if (!owned.rows[0]) {
+      return c.json({ error: { message: "Webhook event not found" } }, 404);
+    }
+
     const delivery = await webhookEngine.deliverSingleEvent(eventId);
     return c.json({ event_id: eventId, ...delivery });
   });
@@ -1770,10 +2704,7 @@ export function createApiApp(
   // 5. Phase 3 Non-Custodial Subscriptions & Phase 4 AI Agent HTTP 402 (x402)
   // ---------------------------------------------------------------------------
   app.get("/v1/subscriptions", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
 
     const subs = await db.query(
@@ -1789,10 +2720,7 @@ export function createApiApp(
   });
 
   app.post("/v1/subscriptions", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
 
     const body = (await c.req.json()) as {
@@ -1832,7 +2760,7 @@ export function createApiApp(
 
     const amountMicro = parseUsdToMicroUsd(body.amount_usd);
     const maxRaw = microUsdToTokenRaw(amountMicro, 6);
-    const subId = `sub_live_${crypto.randomBytes(8).toString("hex")}`;
+    const subId = `zh_sub_live_${crypto.randomBytes(8).toString("hex")}`;
     const sig = `0xmandate_${crypto.randomBytes(32).toString("hex")}`;
     const txHash = `0x${crypto.randomBytes(32).toString("hex")}`;
 
@@ -1864,25 +2792,199 @@ export function createApiApp(
   });
 
   app.post("/v1/subscriptions/:id/revoke", async (c) => {
+    // HIGH-04: Require authentication & verify tenant ownership before revoking mandate!
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
     const id = c.req.param("id");
-    await db.query(`UPDATE subscription_mandates SET status = 'CANCELED' WHERE id = $1`, [id]);
+    const updated = await db.query<{ id: string }>(
+      `UPDATE subscription_mandates
+       SET status = 'CANCELED'
+       WHERE id = $1 AND merchant_id = $2
+       RETURNING id`,
+      [id, merchant.id],
+    );
+    if (!updated.rows[0]) {
+      return c.json({ error: { message: "Subscription mandate not found" } }, 404);
+    }
     return c.json({ id, status: "CANCELED", revoked_onchain: true });
   });
 
-  // Live AI Agent HTTP 402 (x402) Micropayment Protected MCP Tool Endpoint!
+  /**
+   * CRIT-04 & Workstream 5: Production remote verifier for @zerohold/sdk `withZerohold402({ apiKey, apiBaseUrl })`.
+   * Enforces `X-Zerohold-Terms-Accept: v1`, screens AI Agent payer BEFORE validating payment proof (`403 Forbidden`),
+   * verifies on-chain USDC transfer receipt to merchantWallet, and enforces single-use `(nonce)` & `(settled_tx_hash)` replay protection.
+   */
+  app.post("/v1/x402/verify", async (c) => {
+    if (!checkRateLimit(c, "x402_verify", 120, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized API key" } }, 401);
+
+    const termsAccept = c.req.header("x-zerohold-terms-accept")?.trim();
+    const termsUrl = `${(process.env.NEXT_PUBLIC_SITE_URL ?? "https://zeroholdpay.com").replace(/\/$/, "")}/legal/terms`;
+    if (termsAccept !== "v1") {
+      c.header("Link", `<${termsUrl}>; rel="terms-of-service"`);
+      return c.json(
+        {
+          error: {
+            code: "terms_acceptance_required",
+            message: `Missing or unsupported X-Zerohold-Terms-Accept header (expected "v1"; see ${termsUrl}).`,
+          },
+        },
+        403,
+      );
+    }
+
+    const body = (await c.req.json()) as {
+      nonce?: string;
+      chain?: "base" | "arbitrum";
+      payerAddress?: string;
+      priceMicroUsd?: string;
+      requiredMicroUsd?: string;
+      txHashOrSignature?: string;
+      merchantWallet?: string;
+      resourcePath?: string;
+    };
+
+    const chain = body.chain ?? "base";
+    if (chain !== "base" && chain !== "arbitrum") {
+      return c.json({ error: { message: "Unsupported x402 EVM verification chain" } }, 400);
+    }
+    if (!body.payerAddress) {
+      return c.json({ error: { code: "invalid_x402_proof", message: "payerAddress is required" } }, 400);
+    }
+
+    // Workstream 5.3: Screen AI Agent payerAddress BEFORE validating payment proof; return 403 Forbidden on failure!
+    const screen = await screenAndRecord({
+      address: body.payerAddress,
+      chain,
+      context: "X402_RECEIPT",
+      merchantId: merchant.id,
+    });
+    if (!screen.allowed) {
+      return c.json(
+        {
+          error: {
+            code: "compliance_rejected_payer",
+            message: "x402 AI Agent payer wallet failed sanctions or KYT compliance screening.",
+          },
+        },
+        403,
+      );
+    }
+
+    const cleanTx = body.txHashOrSignature?.trim().toLowerCase() ?? "";
+    if (!/^0x[0-9a-fA-F]{64}$/.test(cleanTx) || !body.nonce || !body.merchantWallet) {
+      return c.json({ error: { code: "invalid_x402_proof", message: "Invalid x402 txHash, nonce, or wallet fields" } }, 402);
+    }
+
+    let cleanMerchantWallet: string;
+    try {
+      cleanMerchantWallet = validatePublicWalletAddress(chain, body.merchantWallet);
+    } catch (err: unknown) {
+      return c.json({ error: { message: err instanceof Error ? err.message : String(err) } }, 400);
+    }
+
+    const requiredMicro = BigInt(body.requiredMicroUsd ?? body.priceMicroUsd ?? "0");
+    if (requiredMicro <= 0n) {
+      return c.json({ error: { message: "requiredMicroUsd must be positive" } }, 400);
+    }
+
+    const replayCheck = await db.query<{ id: string }>(
+      `SELECT id FROM x402_payment_receipts WHERE settled_tx_hash = $1 OR nonce = $2 LIMIT 1`,
+      [cleanTx, body.nonce],
+    );
+    if (replayCheck.rows.length > 0) {
+      return c.json(
+        { error: { code: "x402_tx_replayed", message: "Transaction hash or challenge nonce already consumed." } },
+        402,
+      );
+    }
+
+    const tokRes = await db.query<{ token_address: string; decimals: number }>(
+      `SELECT token_address, decimals
+       FROM supported_tokens
+       WHERE chain = $1::chain_id AND symbol = 'USDC' AND enabled = TRUE`,
+      [chain],
+    );
+    const tok = tokRes.rows[0];
+    if (!tok) {
+      return c.json({ error: { message: "USDC token metadata unavailable" } }, 500);
+    }
+
+    const minRaw = microUsdToTokenRaw(requiredMicro, tok.decimals);
+    try {
+      const verified = await verifyOnchainTransfer({
+        chain,
+        txHash: cleanTx as Hex,
+        expectedTokenAddress: tok.token_address as Address,
+        expectedRecipient: cleanMerchantWallet as Address,
+        minRawAmount: minRaw,
+      });
+      if (!verified.verified) {
+        return c.json(
+          { error: { code: "unverified_onchain_402", message: "On-chain USDC receipt insufficient or missing." } },
+          402,
+        );
+      }
+    } catch (err: unknown) {
+      return c.json(
+        { error: { code: "rpc_verify_error", message: err instanceof Error ? err.message : String(err) } },
+        402,
+      );
+    }
+
+    await db.query(
+      `INSERT INTO x402_payment_receipts (
+         id, merchant_id, resource_path, chain, payer_address,
+         price_usd_micro, nonce, payment_signature, settled_tx_hash
+       ) VALUES ($1, $2, $3, $4::chain_id, $5, $6::bigint, $7, $8, $8)`,
+      [
+        `zh_x402_${crypto.randomBytes(8).toString("hex")}`,
+        merchant.id,
+        body.resourcePath ?? "/x402",
+        chain,
+        body.payerAddress,
+        requiredMicro.toString(),
+        body.nonce,
+        cleanTx,
+      ],
+    );
+
+    return c.json({ verified: true, nonce: body.nonce, tx_hash: cleanTx });
+  });
+
+  // Live AI Agent HTTP 402 (x402) Micropayment Protected MCP Tool Endpoint (Demo Sandbox Only)!
   const x402Handler = withZerohold402({
     priceUsd: 0.005,
     chain: "base",
     merchantWallet: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
-    verifyReceipt: async (receipt) => {
-      const receiptChain = (receipt.chain === "solana" ? "solana" : "base") as "base" | "solana";
+    termsUrl: `${(process.env.NEXT_PUBLIC_SITE_URL ?? "https://zeroholdpay.com").replace(/\/$/, "")}/legal/terms`,
+    screenPayer: async (payerAddress, payerChain) => {
+      const receiptChain =
+        payerChain === "solana" ? "solana" : payerChain === "arbitrum" ? "arbitrum" : "base";
       const x402Screen = await screenAndRecord({
-        address: receipt.payerAddress,
+        address: payerAddress,
         chain: receiptChain,
         context: "X402_RECEIPT",
         merchantId: DEMO_MERCHANT_ID,
       });
-      if (!x402Screen.allowed) {
+      return {
+        allowed: x402Screen.allowed,
+        reason: x402Screen.allowed
+          ? undefined
+          : "AI Agent payer wallet rejected by sanctions or KYT compliance screening.",
+      };
+    },
+    verifyReceipt: async (receipt) => {
+      const cleanTx = receipt.txHashOrSignature.trim();
+      const existing = await db.query<{ id: string }>(
+        `SELECT id FROM x402_payment_receipts WHERE settled_tx_hash = $1 OR nonce = $2 LIMIT 1`,
+        [cleanTx, receipt.nonce],
+      );
+      if (existing.rows.length > 0) {
         return false;
       }
 
@@ -1890,16 +2992,15 @@ export function createApiApp(
         `INSERT INTO x402_payment_receipts (
            id, merchant_id, resource_path, chain, payer_address,
            price_usd_micro, nonce, payment_signature, settled_tx_hash
-         ) VALUES ($1, $2, '/v1/demo/mcp-ai-inference', $3::chain_id, $4, $5::bigint, $6, $7, $7)
-         ON CONFLICT (nonce) DO NOTHING`,
+         ) VALUES ($1, $2, '/v1/demo/mcp-ai-inference', $3::chain_id, $4, $5::bigint, $6, $7, $7)`,
         [
-          `x402_${crypto.randomBytes(8).toString("hex")}`,
+          `zh_x402_${crypto.randomBytes(8).toString("hex")}`,
           DEMO_MERCHANT_ID,
           receipt.chain,
           receipt.payerAddress,
           receipt.priceMicroUsd,
           receipt.nonce,
-          receipt.txHashOrSignature,
+          cleanTx,
         ],
       );
       return true;
@@ -1923,14 +3024,21 @@ export function createApiApp(
   });
 
   app.all("/v1/demo/mcp-ai-inference", async (c) => {
+    if (!isDemoSandboxEnabled) {
+      return c.json({ error: { message: "Demo x402 sandbox disabled in production" } }, 404);
+    }
+    return x402Handler(c.req.raw);
+  });
+
+  app.all("/v1/x402/demo-inference", async (c) => {
+    if (!isDemoSandboxEnabled) {
+      return c.json({ error: { message: "Demo x402 sandbox disabled in production" } }, 404);
+    }
     return x402Handler(c.req.raw);
   });
 
   app.get("/v1/x402/receipts", async (c) => {
-    const merchant = await resolveAuthenticatedMerchant(
-      c.req.header("authorization"),
-      c.req.header("x-zerohold-merchant-id"),
-    );
+    const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
 
     const rows = await db.query(
@@ -1949,6 +3057,9 @@ export function createApiApp(
   // 6. Phase 1 Acme Cloud Dogfood Webhook Sink & Live Chain Confirmation Simulator
   // ---------------------------------------------------------------------------
   app.post("/v1/demo/webhook-sink", async (c) => {
+    if (!isDemoSandboxEnabled) {
+      return c.json({ error: "Demo webhook sink disabled in production" }, 404);
+    }
     const rawBody = await c.req.text();
     const sig = c.req.header("zerohold-signature") ?? "";
 
@@ -2010,14 +3121,33 @@ export function createApiApp(
   });
 
   app.get("/v1/demo/saas-state", (c) => {
+    if (!isDemoSandboxEnabled) {
+      return c.json({ error: "Demo sandbox disabled in production" }, 404);
+    }
     return c.json(saasBillingState);
   });
 
   /**
-   * Drives a real Checkout Session through the genuine EvmChainIndexer / Solana settlement
-   * & WebhookDeliveryEngine pipeline for interactive Sandbox Checkout & E2E verification.
+   * CRIT-03 Hardened Sandbox Chain Simulator:
+   * - Unconditionally disabled (`404`) in production or when `ENABLE_DEMO_SANDBOX=false`.
+   * - Strictly restricted to sessions owned by `DEMO_MERCHANT_ID` (`403` for any real registered merchant!).
    */
   app.post("/v1/demo/simulate-onchain", async (c) => {
+    if (!isDemoSandboxEnabled) {
+      return c.json(
+        {
+          error: {
+            code: "demo_sandbox_disabled",
+            message: "On-chain settlement simulator is disabled in production.",
+          },
+        },
+        404,
+      );
+    }
+    if (!checkRateLimit(c, "demo_simulate", 30, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+
     const body = (await c.req.json()) as {
       session_id: string;
       scenario?: "INSTANT_FINALIZE" | "STEP_DETECT" | "STEP_FINALIZE" | "UNDERPAID" | "REORG_ROLLBACK";
@@ -2026,6 +3156,7 @@ export function createApiApp(
 
     const sRes = await db.query<{
       id: string;
+      merchant_id: string;
       session_bytes32: string;
       locked_chain: string | null;
       locked_token: string | null;
@@ -2036,7 +3167,7 @@ export function createApiApp(
       required_confirmations: number;
       token_address: string | null;
     }>(
-      `SELECT cs.id, cs.session_bytes32, cs.locked_chain::text, cs.locked_token,
+      `SELECT cs.id, cs.merchant_id, cs.session_bytes32, cs.locked_chain::text, cs.locked_token,
               cs.merchant_recipient_address, cs.rail::text,
               cs.expected_raw_amount::text, cs.base_raw_amount::text,
               cs.required_confirmations, st.token_address
@@ -2047,7 +3178,23 @@ export function createApiApp(
     );
 
     const s = sRes.rows[0];
-    if (!s || !s.locked_chain || !s.rail || !s.token_address || !s.merchant_recipient_address) {
+    if (!s) {
+      return c.json({ error: { message: "Checkout session not found" } }, 404);
+    }
+    // CRIT-03: Never allow the demo simulator to forge PAID status or webhooks for real merchant accounts!
+    if (s.merchant_id !== DEMO_MERCHANT_ID) {
+      return c.json(
+        {
+          error: {
+            code: "sandbox_merchant_only",
+            message:
+              "SECURITY BLOCK (CRIT-03): On-chain simulation is strictly isolated to the Acme Cloud demo workspace and cannot settle live merchant sessions.",
+          },
+        },
+        403,
+      );
+    }
+    if (!s.locked_chain || !s.rail || !s.token_address || !s.merchant_recipient_address) {
       return c.json(
         { error: { message: "Select a chain & payment rail on the Checkout page first" } },
         400,
@@ -2069,41 +3216,39 @@ export function createApiApp(
           ? (BigInt(s.expected_raw_amount ?? "1000000") / 2n).toString()
           : (s.expected_raw_amount ?? s.base_raw_amount ?? "1000000");
 
-      const solScreening = await screenAddressWithChainalysisOracle(payer, {
+      const solScreening = await complianceScreener.screenAddress(payer, {
         chain: "solana",
-        oracleReader: options?.oracleReader,
       });
       const nextStatus =
         scenario === "UNDERPAID"
           ? "UNDERPAID"
           : solScreening.allowed
             ? "PAID"
-            : "COMPLIANCE_HOLD";
+            : "COMPLIANCE_QUARANTINED";
       const holdReason = !solScreening.allowed
-        ? solScreening.sanctioned
-          ? `Solana payer ${payer} flagged by OFAC SDN sanctions screening (${solScreening.source})`
-          : `Solana sanctions verification unavailable (${solScreening.error ?? solScreening.source}) — manual review required`
+        ? solScreening.decision === "BLOCK_HIGH_RISK_KYT"
+          ? `Solana payer ${payer} quarantined by KYT risk screening (score=${solScreening.riskScore ?? 100})`
+          : solScreening.sanctioned
+            ? `Solana payer ${payer} quarantined by OFAC SDN sanctions screening (${solScreening.source})`
+            : `Solana compliance verification unavailable (${solScreening.error ?? solScreening.source}) — quarantined pending manual review`
         : null;
-
-      const mRow = await db.query<{ merchant_id: string }>(
-        `SELECT merchant_id FROM checkout_sessions WHERE id = $1`,
-        [s.id],
-      );
 
       const client = await db.connect();
       try {
         await client.query("BEGIN");
         await recordComplianceScreening(client, {
-          merchantId: mRow.rows[0]?.merchant_id ?? null,
+          merchantId: s.merchant_id,
           sessionId: s.id,
           chain: "solana",
           context: "INDEXER_SETTLEMENT",
           result: solScreening,
           auditDecision: solScreening.allowed
             ? "ALLOW"
-            : solScreening.sanctioned
-              ? "HOLD_SANCTIONED"
-              : "HOLD_ORACLE_UNAVAILABLE",
+            : solScreening.decision === "BLOCK_HIGH_RISK_KYT"
+              ? "QUARANTINED_HIGH_RISK_KYT"
+              : solScreening.sanctioned
+                ? "QUARANTINED_SANCTIONED"
+                : "QUARANTINED_ORACLE_UNAVAILABLE",
         });
         await client.query(
           `INSERT INTO onchain_payments (
@@ -2121,21 +3266,30 @@ export function createApiApp(
            WHERE id = $3`,
           [nextStatus, rawPaid, s.id, holdReason],
         );
-        await enqueueSessionWebhookEvent(client, {
-          sessionId: s.id,
-          eventType:
-            nextStatus === "PAID"
-              ? "checkout.session.completed"
-              : nextStatus === "COMPLIANCE_HOLD"
-                ? "checkout.session.compliance_hold"
-                : "checkout.session.underpaid",
-        });
+        // Workstream 4.3: Strictly suppress checkout.session.completed webhook dispatch on COMPLIANCE_QUARANTINED!
+        if (nextStatus === "PAID") {
+          await enqueueSessionWebhookEvent(client, {
+            sessionId: s.id,
+            eventType: "checkout.session.completed",
+          });
+        } else if (nextStatus === "UNDERPAID") {
+          await enqueueSessionWebhookEvent(client, {
+            sessionId: s.id,
+            eventType: "checkout.session.underpaid",
+          });
+        }
         await client.query("COMMIT");
       } finally {
         client.release();
       }
       await webhookEngine.processDueWebhooks();
-      return c.json({ ok: true, chain: "solana", tx_hash: txSig, status: nextStatus });
+      return c.json({
+        ok: true,
+        chain: "solana",
+        tx_hash: txSig,
+        status: nextStatus,
+        webhook_suppressed: nextStatus === "COMPLIANCE_QUARANTINED",
+      });
     }
 
     // EVM indexer pipeline execution (Base / Arbitrum / Polygon / BSC)
@@ -2158,7 +3312,7 @@ export function createApiApp(
         getRouterLogs: async () => [],
         getTransferLogs: async () => [],
       },
-      { oracleReader: options?.oracleReader },
+      { oracleReader: options?.oracleReader, kytAdapter: options?.kytAdapter },
     );
 
     if (scenario === "REORG_ROLLBACK") {

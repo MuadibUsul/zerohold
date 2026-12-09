@@ -1,4 +1,4 @@
-// Prisma Schema mirroring packages/db/migrations/001_init_zerohold.sql & 002_extended_zerohold.sql
+// Prisma Schema mirroring packages/db/migrations/001..007
 // Note: Partial unique index idx_unique_direct_transfer_fingerprint is enforced via native SQL migration.
 
 generator client {
@@ -35,25 +35,35 @@ enum SessionStatus {
   PAID
   UNDERPAID
   EXPIRED
+  GRACE
   COMPLIANCE_HOLD
+  COMPLIANCE_QUARANTINED
 
   @@map("session_status")
 }
 
 model Merchant {
-  id                    String   @id
-  email                 String   @unique
-  name                  String
-  publishableKey        String?  @unique @map("publishable_key")
-  apiKeyPrefix          String   @map("api_key_prefix")
-  apiKeySha256          String   @unique @map("api_key_sha256")
-  webhookUrl            String?  @map("webhook_url")
-  webhookSecretEncrypted String  @map("webhook_secret_encrypted")
-  feeBps                Int      @default(40) @map("fee_bps")
-  creditBalanceMicroUsd BigInt   @default(5000000) @map("credit_balance_micro_usd")
-  totpSecretEncrypted   String?  @map("totp_secret_encrypted")
-  totpEnabled           Boolean  @default(false) @map("totp_enabled")
-  createdAt             DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  id                     String    @id
+  email                  String    @unique
+  name                   String
+  publishableKey         String?   @unique @map("publishable_key")
+  apiKeyPrefix           String    @map("api_key_prefix")
+  apiKeySha256           String    @unique @map("api_key_sha256")
+  webhookUrl             String?   @map("webhook_url")
+  webhookSecretEncrypted String    @map("webhook_secret_encrypted")
+  feeBps                 Int       @default(0) @map("fee_bps")
+  feeRoutingMode         String    @default("SAAS_DIRECT") @map("fee_routing_mode")
+  creditBalanceMicroUsd  BigInt    @default(5000000) @map("credit_balance_micro_usd")
+  totpSecretEncrypted    String?   @map("totp_secret_encrypted")
+  totpPendingSecretEnc   String?   @map("totp_pending_secret_encrypted")
+  totpEnabled            Boolean   @default(false) @map("totp_enabled")
+  totpLastUsedStep       BigInt?   @map("totp_last_used_step")
+  totpFailedAttempts     Int       @default(0) @map("totp_failed_attempts")
+  totpLockedUntil        DateTime? @map("totp_locked_until") @db.Timestamptz(6)
+  tosAcceptedAt          DateTime? @map("tos_accepted_at") @db.Timestamptz(6)
+  tosVersion             String?   @map("tos_version")
+  tosIpHash              String?   @map("tos_ip_hash")
+  createdAt              DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
 
   wallets          MerchantWallet[]
   checkoutSessions CheckoutSession[]
@@ -163,6 +173,8 @@ model ComplianceScreening {
   oracleAvailable Boolean  @default(true) @map("oracle_available")
   source          String
   oracleAddress   String?  @map("oracle_address")
+  riskScore       Int?     @map("risk_score")
+  riskCategories  String?  @map("risk_categories")
   errorDetail     String?  @map("error_detail")
   latencyMs       Int      @default(0) @map("latency_ms")
   createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)

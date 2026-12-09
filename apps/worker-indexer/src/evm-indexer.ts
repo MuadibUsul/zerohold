@@ -8,9 +8,11 @@ import {
   type Hex,
 } from "viem";
 import {
+  createComplianceScreener,
   recordComplianceScreening,
-  screenAddressWithChainalysisOracle,
   settleSessionCreditDeduction,
+  type ComplianceAuditDecision,
+  type ComplianceScreener,
   type OfacScreeningResult,
   type ScreenAddressOptions,
 } from "@zerohold/core-ledger";
@@ -82,6 +84,7 @@ export interface EvmRpcClientLike {
  */
 export class EvmChainIndexer {
   private readonly rpc: EvmRpcClientLike;
+  private readonly screener: ComplianceScreener;
 
   constructor(
     private readonly db: DbPoolLike,
@@ -93,6 +96,11 @@ export class EvmChainIndexer {
     injectedRpcClient?: EvmRpcClientLike,
     private readonly screeningOptions?: ScreenAddressOptions,
   ) {
+    this.screener = createComplianceScreener({
+      oracleReader: screeningOptions?.oracleReader,
+      kytAdapter: screeningOptions?.kytAdapter,
+      externalScreeningUrl: screeningOptions?.externalScreeningUrl,
+    });
     if (injectedRpcClient) {
       this.rpc = injectedRpcClient;
     } else {
@@ -232,7 +240,10 @@ export class EvmChainIndexer {
    * Roll back 20 blocks (or genesis floor), mark unfinalized payments on orphaned blocks as orphaned = TRUE,
    * and reset DETECTED / CONFIRMING sessions back to OPEN with confirmations = 0.
    */
-  public async handleReorg(divergedAtBlock: bigint, rollbackDepth = 20n): Promise<void> {
+  public async handleReorg(
+    divergedAtBlock: bigint,
+    rollbackDepth = this.requiredConfirmations * 2n > 20n ? this.requiredConfirmations * 2n : 20n,
+  ): Promise<void> {
     const safeRollbackTo = divergedAtBlock > rollbackDepth ? divergedAtBlock - rollbackDepth : 0n;
     const anchorBlock = await this.rpc.getBlock({ blockNumber: safeRollbackTo });
 
@@ -251,7 +262,8 @@ export class EvmChainIndexer {
         const sessionIds = [...new Set(orphaned.rows.map((r) => r.session_id))];
         await client.query(
           `UPDATE checkout_sessions
-           SET status = 'OPEN', confirmations = 0, paid_raw_amount = 0
+           SET status = CASE WHEN expires_at <= NOW() AND grace_expires_at > NOW() THEN 'GRACE'::session_status ELSE 'OPEN'::session_status END,
+               confirmations = 0, paid_raw_amount = 0
            WHERE id = ANY($1::text[]) AND status IN ('DETECTED', 'CONFIRMING')`,
           [sessionIds],
         );
@@ -302,7 +314,8 @@ export class EvmChainIndexer {
        JOIN supported_tokens st ON st.chain = cs.locked_chain AND st.symbol = cs.locked_token
        WHERE cs.locked_chain = $1::chain_id
          AND cs.rail = 'DIRECT_TRANSFER'
-         AND (cs.status IN ('OPEN', 'DETECTED', 'CONFIRMING') OR cs.grace_expires_at > NOW())`,
+         AND (cs.status IN ('OPEN', 'DETECTED', 'CONFIRMING', 'GRACE')
+              OR (cs.status = 'EXPIRED' AND cs.grace_expires_at > NOW()))`,
       [this.chainKey],
     );
     return {
@@ -373,7 +386,8 @@ export class EvmChainIndexer {
            AND lower(cs.merchant_recipient_address) = $3
            AND cs.rail = 'DIRECT_TRANSFER'
            AND cs.expected_raw_amount = $4::numeric
-           AND (cs.status IN ('OPEN', 'DETECTED', 'CONFIRMING') OR cs.grace_expires_at > NOW())
+           AND (cs.status IN ('OPEN', 'DETECTED', 'CONFIRMING', 'GRACE')
+                OR (cs.status = 'EXPIRED' AND cs.grace_expires_at > NOW()))
          ORDER BY cs.created_at DESC
          LIMIT 1
        )
@@ -416,36 +430,44 @@ export class EvmChainIndexer {
          GROUP BY session_id
        ) sub ON sub.session_id = cs.id
        JOIN onchain_payments op ON op.session_id = cs.id AND op.chain = $3::chain_id AND op.orphaned = FALSE
-       WHERE (cs.status IN ('OPEN', 'DETECTED', 'CONFIRMING')
+       WHERE (cs.status IN ('OPEN', 'DETECTED', 'CONFIRMING', 'GRACE')
               OR (cs.status = 'EXPIRED' AND cs.grace_expires_at > NOW()))
          AND sub.total_paid >= COALESCE(cs.expected_raw_amount, cs.base_raw_amount)
          AND ($1::bigint - sub.max_block + 1) >= LEAST($2::bigint, cs.required_confirmations::bigint)`,
       [headNumber.toString(), this.requiredConfirmations.toString(), this.chainKey],
     );
 
-    const sessionHoldReasons = new Map<string, string>();
+    const sessionQuarantineReasons = new Map<string, string>();
     const screeningRecords: Array<{
       sessionId: string;
       merchantId: string;
       result: OfacScreeningResult;
-      auditDecision: "ALLOW" | "HOLD_SANCTIONED" | "HOLD_ORACLE_UNAVAILABLE";
+      auditDecision: ComplianceAuditDecision;
     }> = [];
 
     for (const cand of readyCandidates.rows) {
-      const res = await screenAddressWithChainalysisOracle(cand.payer_address, {
+      const res = await this.screener.screenAddress(cand.payer_address, {
         ...this.screeningOptions,
         chain: this.chainKey,
       });
       if (!res.allowed) {
-        const reason = res.sanctioned
-          ? `Payer ${cand.payer_address} flagged by sanctions screening (${res.source})`
-          : `Sanctions oracle verification unavailable (${res.error ?? res.source}) — manual review required`;
-        sessionHoldReasons.set(cand.session_id, reason);
+        const reason =
+          res.decision === "BLOCK_HIGH_RISK_KYT"
+            ? `Payer ${cand.payer_address} quarantined by KYT risk screening (score ${res.riskScore ?? 100}: ${(res.riskCategories ?? []).join(",") || "high_risk"})`
+            : res.sanctioned
+              ? `Payer ${cand.payer_address} quarantined by sanctions screening (${res.source})`
+              : `Sanctions oracle verification unavailable (${res.error ?? res.source}) — quarantined pending compliance review`;
+        sessionQuarantineReasons.set(cand.session_id, reason);
         screeningRecords.push({
           sessionId: cand.session_id,
           merchantId: cand.merchant_id,
           result: res,
-          auditDecision: res.sanctioned ? "HOLD_SANCTIONED" : "HOLD_ORACLE_UNAVAILABLE",
+          auditDecision:
+            res.decision === "BLOCK_HIGH_RISK_KYT"
+              ? "QUARANTINED_HIGH_RISK_KYT"
+              : res.sanctioned
+                ? "QUARANTINED_SANCTIONED"
+                : "QUARANTINED_ORACLE_UNAVAILABLE",
         });
       } else {
         screeningRecords.push({
@@ -457,7 +479,7 @@ export class EvmChainIndexer {
       }
     }
 
-    const heldSessionIds = [...sessionHoldReasons.keys()];
+    const quarantinedSessionIds = [...sessionQuarantineReasons.keys()];
 
     const client = await this.db.connect();
     try {
@@ -487,7 +509,7 @@ export class EvmChainIndexer {
                WHEN sub.total_paid >= COALESCE(cs.expected_raw_amount, cs.base_raw_amount)
                     AND ($1::bigint - sub.max_block + 1) >= LEAST($2::bigint, cs.required_confirmations::bigint)
                     AND cs.id = ANY($4::text[])
-                 THEN 'COMPLIANCE_HOLD'::session_status
+                 THEN 'COMPLIANCE_QUARANTINED'::session_status
                WHEN sub.total_paid >= COALESCE(cs.expected_raw_amount, cs.base_raw_amount)
                     AND ($1::bigint - sub.max_block + 1) >= LEAST($2::bigint, cs.required_confirmations::bigint)
                  THEN 'PAID'::session_status
@@ -512,10 +534,10 @@ export class EvmChainIndexer {
            GROUP BY session_id
          ) sub
          WHERE cs.id = sub.session_id
-           AND (cs.status IN ('OPEN', 'DETECTED', 'CONFIRMING')
+           AND (cs.status IN ('OPEN', 'DETECTED', 'CONFIRMING', 'GRACE')
                 OR (cs.status = 'EXPIRED' AND cs.grace_expires_at > NOW()))
          RETURNING cs.id, cs.merchant_id, cs.status::text, cs.rail::text`,
-        [headNumber.toString(), this.requiredConfirmations.toString(), this.chainKey, heldSessionIds],
+        [headNumber.toString(), this.requiredConfirmations.toString(), this.chainKey, quarantinedSessionIds],
       );
 
       const settledIds: string[] = [];
@@ -530,7 +552,6 @@ export class EvmChainIndexer {
             [row.id],
           );
 
-          // Deduct 0.4% Credit Tank if Rail B (DIRECT_TRANSFER); Rail A consumes 0 Credit!
           const creditRes = await settleSessionCreditDeduction(client, row.id);
           if (creditRes.deducted && creditRes.lowBalanceAlertTriggered) {
             await enqueueLowCreditWebhookEvent(
@@ -544,17 +565,15 @@ export class EvmChainIndexer {
             sessionId: row.id,
             eventType: "checkout.session.completed",
           });
-        } else if (row.status === "COMPLIANCE_HOLD") {
+        } else if (row.status === "COMPLIANCE_QUARANTINED") {
           const reason =
-            sessionHoldReasons.get(row.id) ?? "Flagged by sanctions screening — manual review required";
+            sessionQuarantineReasons.get(row.id) ??
+            "Quarantined by sanctions/KYT screening — webhook suppressed";
           await client.query(
             `UPDATE checkout_sessions SET compliance_hold_reason = $1 WHERE id = $2`,
             [reason, row.id],
           );
-          await enqueueSessionWebhookEvent(client, {
-            sessionId: row.id,
-            eventType: "checkout.session.compliance_hold",
-          });
+          // Workstream 4.3: Suppress checkout.session.completed webhook dispatch completely!
         } else if (row.status === "UNDERPAID") {
           await enqueueSessionWebhookEvent(client, {
             sessionId: row.id,
@@ -563,11 +582,21 @@ export class EvmChainIndexer {
         }
       }
 
-      // Auto-expire un-detected OPEN sessions past expires_at (grace_expires_at still protects fingerprint lock)
+      // MED-01: Transition expired DIRECT_TRANSFER sessions into GRACE (protected by partial unique index!)
+      // until grace_expires_at elapses, then transition GRACE / non-direct sessions to EXPIRED.
+      await client.query(
+        `UPDATE checkout_sessions
+         SET status = 'GRACE'
+         WHERE status = 'OPEN'
+           AND rail = 'DIRECT_TRANSFER'
+           AND expires_at <= NOW()
+           AND grace_expires_at > NOW()`,
+      );
       await client.query(
         `UPDATE checkout_sessions
          SET status = 'EXPIRED'
-         WHERE status = 'OPEN' AND expires_at <= NOW()`,
+         WHERE (status = 'OPEN' AND expires_at <= NOW() AND (rail IS DISTINCT FROM 'DIRECT_TRANSFER' OR grace_expires_at <= NOW()))
+            OR (status = 'GRACE' AND grace_expires_at <= NOW())`,
       );
 
       await client.query("COMMIT");

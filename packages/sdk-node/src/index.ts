@@ -6,23 +6,15 @@ import {
 } from "./webhook-signature.js";
 
 export interface CreateCheckoutSessionParams {
-  /** Direct USD string (e.g. "149.00") */
-  amount_usd?: string | number;
-  /** Stripe-compatible line_items support for 10-minute migration from stripe-node */
-  line_items?: Array<{
-    price_data: {
-      currency: "usd" | "usdc";
-      product_data: { name: string; description?: string };
-      unit_amount: number; // in cents, e.g. 14900 = $149.00
-    };
-    quantity?: number;
-  }>;
+  /** Exact USD string or number (e.g. "149.00") */
+  amount_usd: string | number;
   client_reference_id?: string;
   customer_email?: string;
   description?: string;
   success_url: string;
   cancel_url: string;
   metadata?: Record<string, string>;
+  payer_address?: string;
   preferred_chain?: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
   preferred_token?: "USDC" | "USDT" | "USDT0";
 }
@@ -31,7 +23,17 @@ export interface CheckoutSessionObject {
   id: string;
   object: "checkout.session";
   url: string;
-  status: "OPEN" | "DETECTED" | "CONFIRMING" | "PAID" | "UNDERPAID" | "EXPIRED";
+  status:
+    | "OPEN"
+    | "DETECTED"
+    | "CONFIRMING"
+    | "PAID"
+    | "UNDERPAID"
+    | "EXPIRED"
+    | "GRACE"
+    | "COMPLIANCE_HOLD"
+    | "COMPLIANCE_QUARANTINED";
+  fee_routing_mode?: "SAAS_DIRECT" | "PROTOCOL_SPLIT";
   amount_usd: string;
   amount_usd_micro: string;
   client_reference_id: string | null;
@@ -63,14 +65,18 @@ export interface RecordRefundParams {
 export interface ZeroholdClientOptions {
   apiBaseUrl?: string;
   fetchImpl?: typeof fetch;
+  /** Automatically attaches X-Zerohold-Terms-Accept header for API & x402 calls (default "v1"). */
+  termsAcceptVersion?: string;
 }
 
 /**
- * Official Zerohold Node.js SDK — 1:1 API ergonomics aligned with `stripe-node`
+ * Official Zerohold Node.js SDK for Non-Custodial Dual-Rail Web3 Payment Routing.
+ * Uses native `zh_mk_live_` / `zh_mk_test_` merchant keys and `zh_cs_` session identifiers.
  */
 export class Zerohold {
   private readonly apiBaseUrl: string;
   private readonly fetchFn: typeof fetch;
+  private readonly termsAcceptVersion: string;
 
   public readonly checkout: {
     sessions: {
@@ -98,37 +104,23 @@ export class Zerohold {
     private readonly secretKey: string,
     options?: ZeroholdClientOptions,
   ) {
-    if (!secretKey || !secretKey.startsWith("sk_")) {
-      throw new Error("Zerohold SDK requires a valid secret API key starting with sk_live_ or sk_test_");
+    if (!secretKey || !secretKey.startsWith("zh_mk_")) {
+      throw new Error(
+        "Zerohold SDK requires a valid merchant API key starting with zh_mk_live_ or zh_mk_test_",
+      );
     }
-    this.apiBaseUrl = (options?.apiBaseUrl ?? process.env.ZEROHOLD_API_URL ?? "http://localhost:4000").replace(
-      /\/$/,
-      "",
-    );
+    this.apiBaseUrl = (
+      options?.apiBaseUrl ??
+      process.env.ZEROHOLD_API_URL ??
+      "http://localhost:4000"
+    ).replace(/\/$/, "");
     this.fetchFn = options?.fetchImpl ?? fetch;
+    this.termsAcceptVersion = options?.termsAcceptVersion ?? "v1";
 
     this.checkout = {
       sessions: {
         create: async (params) => {
-          let resolvedUsd = params.amount_usd;
-          let resolvedDescription = params.description;
-          if (resolvedUsd === undefined && params.line_items && params.line_items.length > 0) {
-            let totalCents = 0;
-            const names: string[] = [];
-            for (const item of params.line_items) {
-              const qty = item.quantity ?? 1;
-              totalCents += item.price_data.unit_amount * qty;
-              names.push(item.price_data.product_data.name);
-            }
-            resolvedUsd = `${Math.floor(totalCents / 100)}.${String(totalCents % 100).padStart(2, "0")}`;
-            resolvedDescription = resolvedDescription ?? names.join(", ");
-          }
-
-          return this.request<CheckoutSessionObject>("POST", "/v1/checkout/sessions", {
-            ...params,
-            amount_usd: resolvedUsd,
-            description: resolvedDescription,
-          });
+          return this.request<CheckoutSessionObject>("POST", "/v1/checkout/sessions", params);
         },
         retrieve: async (sessionId) => {
           return this.request<CheckoutSessionObject>(
@@ -158,6 +150,7 @@ export class Zerohold {
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${this.secretKey}`,
+        "x-zerohold-terms-accept": this.termsAcceptVersion,
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });

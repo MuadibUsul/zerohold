@@ -45,8 +45,8 @@ export async function signRouterOrderQuote(input: {
     deadline: bigint;
   };
 }> {
-  if (input.feeRawAmount * 10_000n > input.totalRawAmount * 200n) {
-    throw new Error("Fee exceeds protocol hard cap of 200 bps (2.00%)");
+  if (input.feeRawAmount * 10_000n > input.totalRawAmount * 100n) {
+    throw new Error("Fee exceeds protocol hard cap of 100 bps (1.00%)");
   }
 
   const account = privateKeyToAccount(input.signerPrivateKey);

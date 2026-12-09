@@ -1,5 +1,25 @@
 import type { DbClientLike } from "@zerohold/db";
 
+export const MAX_PROTOCOL_FEE_BPS = 100; // Hard cap: 1.00%
+export type FeeRoutingMode = "SAAS_DIRECT" | "PROTOCOL_SPLIT";
+
+export function resolveFeeRoutingMode(explicitMode?: string | null): FeeRoutingMode {
+  const raw = (explicitMode ?? process.env.FEE_ROUTING_MODE ?? "SAAS_DIRECT").trim().toUpperCase();
+  return raw === "PROTOCOL_SPLIT" ? "PROTOCOL_SPLIT" : "SAAS_DIRECT";
+}
+
+export function resolveEffectiveFeeBps(
+  configuredFeeBps: number,
+  explicitMode?: string | null,
+): number {
+  const mode = resolveFeeRoutingMode(explicitMode);
+  if (mode === "SAAS_DIRECT") {
+    return 0;
+  }
+  const fallbackBps = configuredFeeBps > 0 ? configuredFeeBps : 40;
+  return Math.min(MAX_PROTOCOL_FEE_BPS, Math.max(0, fallbackBps));
+}
+
 /**
  * Pure string-based USD parser into micro-USD (1 USD = 1_000_000 microUsd).
  * Eliminates JS floating-point bugs like 149.01 * 1e6 === 149009999.99999997.
@@ -33,9 +53,6 @@ export function formatMicroUsd(microUsd: bigint, fractionDigits = 2): string {
 
 /**
  * Converts micro-USD (1 USD = 1_000_000 microUsd) into exact token smallest unit BigInt.
- * Examples for 149_000_000n ($149.00):
- *   - 6 decimals (Base / Arbitrum / Solana USDC): 149_000_000n
- *   - 18 decimals (BNB Chain USDT): 149_000_000_000_000_000_000n
  */
 export function microUsdToTokenRaw(microUsd: bigint, tokenDecimals: number): bigint {
   if (microUsd <= 0n) throw new Error("Amount must be positive");
@@ -63,11 +80,11 @@ export function formatTokenRaw(
 }
 
 /**
- * Computes platform routing fee using floor integer division (hard capped at 200 bps = 2.00%).
+ * Computes optional protocol routing fee using floor integer division (hard capped at 100 bps = 1.00%).
  */
 export function computeRoutingFeeRaw(totalRaw: bigint, feeBps: number): bigint {
-  if (!Number.isInteger(feeBps) || feeBps < 0 || feeBps > 200) {
-    throw new Error("Fee bps out of protocol bounds (0..200)");
+  if (!Number.isInteger(feeBps) || feeBps < 0 || feeBps > MAX_PROTOCOL_FEE_BPS) {
+    throw new Error(`Fee bps out of protocol bounds (0..${MAX_PROTOCOL_FEE_BPS})`);
   }
   if (totalRaw < 0n) {
     throw new Error("totalRaw cannot be negative");
@@ -102,7 +119,6 @@ export async function lockDirectTransferFingerprint(
   const STEP_MICRO_USD = 100n;
   const MAX_SLOT = 4999;
 
-  // Idempotency check: if this session already locked a fingerprint for the exact same chain+token+merchant while OPEN, return it
   const existing = await db.query<{
     rail: string | null;
     locked_chain: string | null;
@@ -112,9 +128,11 @@ export async function lockDirectTransferFingerprint(
     expected_raw_amount: string | null;
     fee_raw_amount: string | null;
     status: string;
+    expired: boolean;
   }>(
     `SELECT rail::text, locked_chain::text, locked_token, merchant_recipient_address,
-            base_raw_amount::text, expected_raw_amount::text, fee_raw_amount::text, status::text
+            base_raw_amount::text, expected_raw_amount::text, fee_raw_amount::text, status::text,
+            (expires_at <= NOW()) AS expired
      FROM checkout_sessions
      WHERE id = $1`,
     [input.sessionId],
@@ -123,6 +141,9 @@ export async function lockDirectTransferFingerprint(
   const cur = existing.rows[0];
   if (!cur) {
     throw new Error(`Checkout session ${input.sessionId} not found`);
+  }
+  if (cur.status !== "OPEN" || cur.expired) {
+    throw new Error(`Cannot lock or modify fingerprint when session is ${cur.expired ? "EXPIRED" : cur.status}`);
   }
   if (
     cur.rail === "DIRECT_TRANSFER" &&
@@ -149,7 +170,6 @@ export async function lockDirectTransferFingerprint(
     };
   }
 
-  // Query active + 30-minute grace window occupied slots first to minimize collisions
   const occupiedRes = await db.query<{ expected_raw_amount: string }>(
     `SELECT expected_raw_amount::text
      FROM checkout_sessions
@@ -158,7 +178,8 @@ export async function lockDirectTransferFingerprint(
        AND lower(merchant_recipient_address) = lower($3)
        AND rail = 'DIRECT_TRANSFER'
        AND id <> $4
-       AND (status IN ('OPEN', 'DETECTED', 'CONFIRMING') OR grace_expires_at > NOW())`,
+       AND (status IN ('OPEN', 'DETECTED', 'CONFIRMING', 'GRACE', 'COMPLIANCE_HOLD', 'COMPLIANCE_QUARANTINED')
+            OR (status = 'EXPIRED' AND grace_expires_at > NOW()))`,
     [input.chain, input.tokenSymbol, input.merchantAddress, input.sessionId],
   );
   const occupied = new Set(occupiedRes.rows.map((r) => r.expected_raw_amount));

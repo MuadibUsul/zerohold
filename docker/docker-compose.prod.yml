@@ -6,10 +6,9 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: zerohold
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-zerohold_prod_secret}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       POSTGRES_DB: zerohold
-    ports:
-      - "5432:5432"
+    # LOW-01: Internal Docker network only — never expose Postgres 5432 on public host interface
     volumes:
       - zerohold_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -21,9 +20,15 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
-    ports:
-      - "6379:6379"
+    # LOW-01: Enforce Redis authentication & keep port 6379 unexposed on host interface
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--requirepass",
+        "${REDIS_PASSWORD:?REDIS_PASSWORD is required}",
+      ]
     volumes:
       - zerohold_redisdata:/data
 
@@ -34,18 +39,32 @@ services:
     restart: unless-stopped
     command: ["pnpm", "--filter", "@zerohold/api-gateway", "start"]
     environment:
-      DATABASE_URL: postgresql://zerohold:${POSTGRES_PASSWORD:-zerohold_prod_secret}@postgres:5432/zerohold
-      REDIS_URL: redis://redis:6379
+      NODE_ENV: "production"
+      ENABLE_DEMO_SANDBOX: "false"
+      FEE_ROUTING_MODE: ${FEE_ROUTING_MODE:-SAAS_DIRECT}
+      GEO_BLOCKED_COUNTRIES: ${GEO_BLOCKED_COUNTRIES:-KP,IR,CU,SY,RU,BY,CN}
+      GEO_BLOCKED_REGIONS: ${GEO_BLOCKED_REGIONS:-US-NY,UA-43,UA-14,UA-09,RU-CR,CRIMEA,DNR,LNR}
+      DATABASE_URL: postgresql://zerohold:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/zerohold
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379
       API_PORT: "4000"
-      NEXT_PUBLIC_CHECKOUT_URL: ${NEXT_PUBLIC_CHECKOUT_URL:-http://localhost:3001}
-      QUOTE_SIGNER_PRIVATE_KEY: ${QUOTE_SIGNER_PRIVATE_KEY}
-      ENCRYPTION_KEY_HEX: ${ENCRYPTION_KEY_HEX}
-      BASE_ROUTER_ADDRESS: ${BASE_ROUTER_ADDRESS}
-      ARBITRUM_ROUTER_ADDRESS: ${ARBITRUM_ROUTER_ADDRESS}
+      NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-https://zeroholdpay.com}
+      NEXT_PUBLIC_DASHBOARD_URL: ${NEXT_PUBLIC_DASHBOARD_URL:?NEXT_PUBLIC_DASHBOARD_URL is required}
+      NEXT_PUBLIC_CHECKOUT_URL: ${NEXT_PUBLIC_CHECKOUT_URL:?NEXT_PUBLIC_CHECKOUT_URL is required}
+      QUOTE_SIGNER_PRIVATE_KEY: ${QUOTE_SIGNER_PRIVATE_KEY:?QUOTE_SIGNER_PRIVATE_KEY is required}
+      ENCRYPTION_KEY_HEX: ${ENCRYPTION_KEY_HEX:?ENCRYPTION_KEY_HEX is required}
+      PLATFORM_EVM_FEE_WALLET: ${PLATFORM_EVM_FEE_WALLET:?PLATFORM_EVM_FEE_WALLET is required}
+      PLATFORM_SOLANA_FEE_WALLET: ${PLATFORM_SOLANA_FEE_WALLET:?PLATFORM_SOLANA_FEE_WALLET is required}
+      BASE_ROUTER_ADDRESS: ${BASE_ROUTER_ADDRESS:?BASE_ROUTER_ADDRESS is required}
+      ARBITRUM_ROUTER_ADDRESS: ${ARBITRUM_ROUTER_ADDRESS:?ARBITRUM_ROUTER_ADDRESS is required}
+      POLYGON_ROUTER_ADDRESS: ${POLYGON_ROUTER_ADDRESS:-0x8A791620dd6260079BF849Dc5567aDC3F2FdC318}
+      BSC_ROUTER_ADDRESS: ${BSC_ROUTER_ADDRESS:-0x8A791620dd6260079BF849Dc5567aDC3F2FdC318}
       BASE_RPC_PRIMARY: ${BASE_RPC_PRIMARY:-https://mainnet.base.org}
       BASE_RPC_FALLBACK: ${BASE_RPC_FALLBACK:-https://base.llamarpc.com}
+      ARBITRUM_RPC_PRIMARY: ${ARBITRUM_RPC_PRIMARY:-https://arb1.arbitrum.io/rpc}
+      POLYGON_RPC_PRIMARY: ${POLYGON_RPC_PRIMARY:-https://polygon-bor-rpc.publicnode.com}
+      BSC_RPC_PRIMARY: ${BSC_RPC_PRIMARY:-https://bsc-rpc.publicnode.com}
     ports:
-      - "4000:4000"
+      - "127.0.0.1:4000:4000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -59,16 +78,24 @@ services:
     restart: unless-stopped
     command: ["pnpm", "--filter", "@zerohold/worker-indexer", "start"]
     environment:
-      DATABASE_URL: postgresql://zerohold:${POSTGRES_PASSWORD:-zerohold_prod_secret}@postgres:5432/zerohold
-      REDIS_URL: redis://redis:6379
+      NODE_ENV: "production"
+      DATABASE_URL: postgresql://zerohold:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/zerohold
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379
+      ENCRYPTION_KEY_HEX: ${ENCRYPTION_KEY_HEX:?ENCRYPTION_KEY_HEX is required}
       ENABLE_LIVE_MAINNET_POLLING: "true"
-      BASE_ROUTER_ADDRESS: ${BASE_ROUTER_ADDRESS}
-      ARBITRUM_ROUTER_ADDRESS: ${ARBITRUM_ROUTER_ADDRESS}
-      PLATFORM_SOLANA_FEE_WALLET: ${PLATFORM_SOLANA_FEE_WALLET}
+      BASE_ROUTER_ADDRESS: ${BASE_ROUTER_ADDRESS:?BASE_ROUTER_ADDRESS is required}
+      ARBITRUM_ROUTER_ADDRESS: ${ARBITRUM_ROUTER_ADDRESS:?ARBITRUM_ROUTER_ADDRESS is required}
+      POLYGON_ROUTER_ADDRESS: ${POLYGON_ROUTER_ADDRESS:-0x8A791620dd6260079BF849Dc5567aDC3F2FdC318}
+      BSC_ROUTER_ADDRESS: ${BSC_ROUTER_ADDRESS:-0x8A791620dd6260079BF849Dc5567aDC3F2FdC318}
+      PLATFORM_SOLANA_FEE_WALLET: ${PLATFORM_SOLANA_FEE_WALLET:?PLATFORM_SOLANA_FEE_WALLET is required}
       BASE_RPC_PRIMARY: ${BASE_RPC_PRIMARY:-https://mainnet.base.org}
       BASE_RPC_FALLBACK: ${BASE_RPC_FALLBACK:-https://base.llamarpc.com}
       ARBITRUM_RPC_PRIMARY: ${ARBITRUM_RPC_PRIMARY:-https://arb1.arbitrum.io/rpc}
       ARBITRUM_RPC_FALLBACK: ${ARBITRUM_RPC_FALLBACK:-https://arbitrum.llamarpc.com}
+      POLYGON_RPC_PRIMARY: ${POLYGON_RPC_PRIMARY:-https://polygon-bor-rpc.publicnode.com}
+      POLYGON_RPC_FALLBACK: ${POLYGON_RPC_FALLBACK:-https://polygon.llamarpc.com}
+      BSC_RPC_PRIMARY: ${BSC_RPC_PRIMARY:-https://bsc-rpc.publicnode.com}
+      BSC_RPC_FALLBACK: ${BSC_RPC_FALLBACK:-https://binance.llamarpc.com}
       SOLANA_RPC_PRIMARY: ${SOLANA_RPC_PRIMARY:-https://api.mainnet-beta.solana.com}
     depends_on:
       postgres:
@@ -83,10 +110,14 @@ services:
     restart: unless-stopped
     command: ["pnpm", "--filter", "@zerohold/web-dashboard", "start"]
     environment:
-      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000}
-      NEXT_PUBLIC_CHECKOUT_URL: ${NEXT_PUBLIC_CHECKOUT_URL:-http://localhost:3001}
+      NODE_ENV: "production"
+      GEO_BLOCKED_COUNTRIES: ${GEO_BLOCKED_COUNTRIES:-KP,IR,CU,SY,RU,BY,CN}
+      GEO_BLOCKED_REGIONS: ${GEO_BLOCKED_REGIONS:-US-NY,UA-43,UA-14,UA-09,RU-CR,CRIMEA,DNR,LNR}
+      NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-https://zeroholdpay.com}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?NEXT_PUBLIC_API_URL is required}
+      NEXT_PUBLIC_CHECKOUT_URL: ${NEXT_PUBLIC_CHECKOUT_URL:?NEXT_PUBLIC_CHECKOUT_URL is required}
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       - api-gateway
 
@@ -97,9 +128,13 @@ services:
     restart: unless-stopped
     command: ["pnpm", "--filter", "@zerohold/checkout-hosted", "start"]
     environment:
-      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000}
+      NODE_ENV: "production"
+      GEO_BLOCKED_COUNTRIES: ${GEO_BLOCKED_COUNTRIES:-KP,IR,CU,SY,RU,BY,CN}
+      GEO_BLOCKED_REGIONS: ${GEO_BLOCKED_REGIONS:-US-NY,UA-43,UA-14,UA-09,RU-CR,CRIMEA,DNR,LNR}
+      NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-https://zeroholdpay.com}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?NEXT_PUBLIC_API_URL is required}
     ports:
-      - "3001:3001"
+      - "127.0.0.1:3001:3001"
     depends_on:
       - api-gateway
 

@@ -30,6 +30,8 @@ interface ScreeningAuditRow {
   oracle_available: boolean;
   source: string;
   oracle_address: string | null;
+  risk_score?: number | null;
+  risk_categories?: string | null;
   latency_ms: number;
   created_at: string;
 }
@@ -40,21 +42,18 @@ export default function DashboardWalletsSecurityPage() {
   const [logs, setLogs] = useState<SecurityLog[]>([]);
   const [screenings, setScreenings] = useState<ScreeningAuditRow[]>([]);
 
-  // Wallet update state
   const [chain, setChain] = useState<"base" | "arbitrum" | "solana" | "polygon" | "bsc">("base");
   const [address, setAddress] = useState("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
   const [totpCode, setTotpCode] = useState("");
   const [walletStatus, setWalletStatus] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
-  // TOTP Setup state
   const [totpSetup, setTotpSetup] = useState<{
     secret_base32: string;
     otpauth_uri: string;
-    current_code_for_testing: string;
   } | null>(null);
   const [verifyCodeInput, setVerifyCodeInput] = useState("");
+  const [totpError, setTotpError] = useState<string | null>(null);
 
-  // OFAC Screening Tester
   const [ofacAddress, setOfacAddress] = useState("0x098b716b8aaf21512996dc57eb0615e2383e2f96");
   const [ofacResult, setOfacResult] = useState<{
     address: string;
@@ -103,23 +102,32 @@ export default function DashboardWalletsSecurityPage() {
   }
 
   async function startTotpSetup() {
-    const data = await apiFetch<{
-      secret_base32: string;
-      otpauth_uri: string;
-      current_code_for_testing: string;
-    }>("/v1/merchants/totp/setup", { method: "POST" });
-    setTotpSetup(data);
-    setVerifyCodeInput(data.current_code_for_testing);
+    setTotpError(null);
+    try {
+      const data = await apiFetch<{
+        secret_base32: string;
+        otpauth_uri: string;
+      }>("/v1/merchants/totp/setup", { method: "POST" });
+      setTotpSetup(data);
+      setVerifyCodeInput("");
+    } catch (err: unknown) {
+      setTotpError(err instanceof Error ? err.message : String(err));
+    }
   }
 
   async function confirmTotpVerify() {
-    await apiFetch("/v1/merchants/totp/verify", {
-      method: "POST",
-      body: JSON.stringify({ code: verifyCodeInput }),
-    });
-    setTotpSetup(null);
-    setTotpCode(verifyCodeInput);
-    await loadData();
+    setTotpError(null);
+    try {
+      await apiFetch("/v1/merchants/totp/verify", {
+        method: "POST",
+        body: JSON.stringify({ code: verifyCodeInput }),
+      });
+      setTotpSetup(null);
+      setVerifyCodeInput("");
+      await loadData();
+    } catch (err: unknown) {
+      setTotpError(err instanceof Error ? err.message : String(err));
+    }
   }
 
   async function runOfacCheck() {
@@ -142,19 +150,19 @@ export default function DashboardWalletsSecurityPage() {
   return (
     <div className="space-y-7">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-stripe-ink">
-          Payout Wallets, TOTP 2FA Lock & OFAC Shield
+        <h1 className="text-2xl font-bold tracking-tight text-zh-obsidian">
+          Payout Wallets, TOTP 2FA Lock &amp; Pluggable Compliance Screener
         </h1>
-        <p className="text-xs text-stripe-muted mt-0.5">
-          Iron Law #1 & Section 8.3: Zero private keys stored; payout address edits enforce RFC 6238 2FA & 24h security audit alerts.
+        <p className="text-xs text-zh-muted mt-0.5">
+          Iron Law #1: Zero private keys stored; payout address edits enforce RFC 6238 2FA, OFAC SDN + Chainalysis Oracle + KYT risk checks, and immutable audit logs.
         </p>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Bind / Update Public Wallet Form */}
-        <div className="lg:col-span-7 rounded-2xl bg-white border border-stripe-border p-6 shadow-sm space-y-5">
+        <div className="lg:col-span-7 rounded-2xl bg-white border border-zh-border p-6 shadow-sm space-y-5">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-bold text-stripe-ink">Bound Public Receiving Wallets</h2>
+            <h2 className="text-sm font-bold text-zh-obsidian">Bound Public Receiving Wallets</h2>
             <span
               className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
                 totpEnabled
@@ -162,15 +170,15 @@ export default function DashboardWalletsSecurityPage() {
                   : "bg-amber-50 text-amber-800 border border-amber-200"
               }`}
             >
-              {totpEnabled ? "🔒 2FA Tamper Lock Active" : "2FA Optional (Enable ->)"}
+              {totpEnabled ? "🔒 2FA Tamper Lock Active" : "2FA Optional (Enable →)"}
             </span>
           </div>
 
-          <div className="divide-y divide-stripe-border rounded-xl border border-stripe-border bg-stripe-canvas/50">
+          <div className="divide-y divide-zh-border rounded-xl border border-zh-border bg-zh-canvas/60">
             {wallets.map((w) => (
               <div key={w.id} className="px-4 py-3 flex items-center justify-between gap-3 text-xs">
-                <span className="font-bold uppercase text-stripe-ink w-20">{w.chain}</span>
-                <span className="font-mono text-stripe-slate truncate flex-1">{w.address}</span>
+                <span className="font-bold uppercase text-zh-obsidian w-20">{w.chain}</span>
+                <span className="font-mono text-zh-slate truncate flex-1">{w.address}</span>
               </div>
             ))}
           </div>
@@ -190,11 +198,11 @@ export default function DashboardWalletsSecurityPage() {
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
-                <label className="block font-semibold text-stripe-ink mb-1">Chain</label>
+                <label className="block font-semibold text-zh-obsidian mb-1">Chain</label>
                 <select
                   value={chain}
                   onChange={(e) => setChain(e.target.value as typeof chain)}
-                  className="w-full rounded-lg border border-stripe-border px-3 py-2 bg-white font-semibold"
+                  className="w-full rounded-lg border border-zh-border px-3 py-2 bg-white font-semibold"
                 >
                   <option value="base">Base (8453)</option>
                   <option value="arbitrum">Arbitrum (42161)</option>
@@ -205,7 +213,7 @@ export default function DashboardWalletsSecurityPage() {
               </div>
               <div className="sm:col-span-2">
                 <div className="flex items-center justify-between mb-1">
-                  <label className="font-semibold text-stripe-ink">Public Wallet Address</label>
+                  <label className="font-semibold text-zh-obsidian">Public Wallet Address</label>
                   <button
                     type="button"
                     onClick={() =>
@@ -222,92 +230,97 @@ export default function DashboardWalletsSecurityPage() {
                   required
                   value={address}
                   onChange={(e) => setAddress(e.target.value)}
-                  className="w-full rounded-lg border border-stripe-border px-3 py-2 font-mono"
+                  className="w-full rounded-lg border border-zh-border px-3 py-2 font-mono"
                 />
               </div>
             </div>
 
             {totpEnabled && (
               <div>
-                <label className="block font-semibold text-stripe-ink mb-1">
-                  6-Digit Google Authenticator TOTP Code (Required)
+                <label className="block font-semibold text-zh-obsidian mb-1">
+                  6-Digit Authenticator TOTP Code (Required)
                 </label>
                 <input
                   value={totpCode}
                   onChange={(e) => setTotpCode(e.target.value)}
                   placeholder="123456"
-                  className="w-44 rounded-lg border border-stripe-border px-3 py-2 font-mono tracking-widest"
+                  className="w-44 rounded-lg border border-zh-border px-3 py-2 font-mono tracking-widest"
                 />
               </div>
             )}
 
             <button
               type="submit"
-              className="rounded-xl bg-stripe-blurple hover:bg-stripe-blurpleDark text-white font-semibold px-5 py-2.5 transition"
+              className="rounded-xl bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-semibold px-5 py-2.5 transition"
             >
               Update Public Payout Address
             </button>
           </form>
         </div>
 
-        {/* Right Column: TOTP 2FA Activator + Chainalysis OFAC Oracle Shield */}
+        {/* Right Column: TOTP 2FA Activator + Pluggable ComplianceScreener Tester */}
         <div className="lg:col-span-5 space-y-6">
-          {/* TOTP 2FA Card */}
-          <div className="rounded-2xl bg-white border border-stripe-border p-6 shadow-sm space-y-3.5 text-xs">
-            <h2 className="text-sm font-bold text-stripe-ink">
-              Google Authenticator (RFC 6238 TOTP)
+          <div className="rounded-2xl bg-white border border-zh-border p-6 shadow-sm space-y-3.5 text-xs">
+            <h2 className="text-sm font-bold text-zh-obsidian">
+              Authenticator 2FA (RFC 6238 TOTP)
             </h2>
-            <p className="text-stripe-slate leading-relaxed">
-              Prevents attackers from swapping your payout wallet even if your dashboard session is compromised.
+            <p className="text-zh-slate leading-relaxed">
+              Prevents unauthorized payout wallet modifications even if a console session is left unlocked.
             </p>
+            {totpError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-red-700">
+                {totpError}
+              </div>
+            )}
             {totpEnabled ? (
               <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 text-emerald-900 font-medium">
-                ✓ TOTP 2FA Lock is active on all payout wallet modifications.
+                ✓ TOTP 2FA Lock is active on all payout wallet modifications (single-use step &amp; 5-attempt lockout active).
               </div>
             ) : totpSetup ? (
-              <div className="space-y-3 rounded-xl bg-stripe-canvas border border-stripe-border p-3.5">
+              <div className="space-y-3 rounded-xl bg-zh-canvas border border-zh-border p-3.5">
                 <div>
-                  <div className="text-stripe-muted">Base32 Secret:</div>
-                  <code className="font-mono font-bold text-stripe-ink break-all">
+                  <div className="text-zh-muted">Base32 Secret (Add in Authenticator / 1Password):</div>
+                  <code className="font-mono font-bold text-zh-obsidian break-all">
                     {totpSetup.secret_base32}
                   </code>
                 </div>
                 <div>
-                  <div className="text-stripe-muted mb-1">
-                    Current Live 6-Digit Code (pre-filled for instant verification):
+                  <div className="text-zh-muted mb-1">
+                    Enter 6-Digit Authenticator Code to Activate:
                   </div>
                   <input
                     value={verifyCodeInput}
                     onChange={(e) => setVerifyCodeInput(e.target.value)}
-                    className="w-full rounded-lg border border-stripe-border bg-white px-3 py-1.5 font-mono font-bold"
+                    placeholder="123456"
+                    maxLength={6}
+                    className="w-full rounded-lg border border-zh-border bg-white px-3 py-1.5 font-mono font-bold tracking-widest"
                   />
                 </div>
                 <button
                   type="button"
                   onClick={confirmTotpVerify}
-                  className="w-full rounded-lg bg-emerald-600 text-white font-semibold py-2"
+                  className="w-full rounded-lg bg-zh-emeraldDark text-white font-semibold py-2"
                 >
-                  Verify & Enable 2FA Wallet Lock
+                  Verify &amp; Enable 2FA Wallet Lock
                 </button>
               </div>
             ) : (
               <button
                 type="button"
                 onClick={startTotpSetup}
-                className="w-full rounded-xl bg-stripe-ink hover:bg-slate-800 text-white font-semibold py-2.5 transition"
+                className="w-full rounded-xl bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-semibold py-2.5 transition"
               >
                 Enable 2FA Wallet Tamper Lock
               </button>
             )}
           </div>
 
-          {/* Live Chainalysis OFAC Sanctions Oracle Tester */}
-          <div className="rounded-2xl bg-white border border-stripe-border p-6 shadow-sm space-y-3.5 text-xs">
-            <h2 className="text-sm font-bold text-stripe-ink">
-              Live Sanctions Oracle Tester (Fail-Closed)
+          <div className="rounded-2xl bg-white border border-zh-border p-6 shadow-sm space-y-3.5 text-xs">
+            <h2 className="text-sm font-bold text-zh-obsidian">
+              Live ComplianceScreener Tester (SDN + Oracle + KYT)
             </h2>
-            <p className="text-stripe-slate leading-relaxed">
-              Screens EVM addresses against Chainalysis on-chain oracles (<code className="text-stripe-blurple">0x3A91…739B</code> on Base, <code className="text-stripe-blurple">0x40C5…C8fb</code> on Arbitrum/ETH) and Solana keys against OFAC SDN lists.
+            <p className="text-zh-slate leading-relaxed">
+              Screens EVM addresses against deterministic OFAC SDN sets, Chainalysis on-chain oracles (<code className="text-zh-emeraldDark">0x3A91…739B</code> on Base, <code className="text-zh-emeraldDark">0x40C5…C8fb</code> on Arbitrum/ETH), and optional KYT cluster risk adapters.
             </p>
             <div className="flex gap-2 text-[11px]">
               <button
@@ -321,7 +334,7 @@ export default function DashboardWalletsSecurityPage() {
               <button
                 type="button"
                 onClick={() => setOfacAddress("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266")}
-                className="text-stripe-blurple hover:underline font-medium"
+                className="text-zh-emeraldDark hover:underline font-medium"
               >
                 Preset: Clean EOA
               </button>
@@ -329,12 +342,12 @@ export default function DashboardWalletsSecurityPage() {
             <input
               value={ofacAddress}
               onChange={(e) => setOfacAddress(e.target.value)}
-              className="w-full rounded-lg border border-stripe-border px-3 py-2 font-mono"
+              className="w-full rounded-lg border border-zh-border px-3 py-2 font-mono"
             />
             <button
               type="button"
               onClick={runOfacCheck}
-              className="w-full rounded-xl bg-stripe-canvas hover:bg-slate-100 border border-stripe-border font-semibold text-stripe-ink py-2.5 transition"
+              className="w-full rounded-xl bg-zh-canvas hover:bg-slate-100 border border-zh-border font-semibold text-zh-obsidian py-2.5 transition"
             >
               Screen Wallet Live
             </button>
@@ -350,7 +363,7 @@ export default function DashboardWalletsSecurityPage() {
                 <div>
                   Decision:{" "}
                   {ofacResult.sanctioned
-                    ? "⛔ SANCTIONED (BLOCKED)"
+                    ? "⛔ SANCTIONED / HIGH-RISK (BLOCKED)"
                     : ofacResult.allowed
                       ? "✓ ALLOW (CLEAN)"
                       : `⚠ BLOCKED (${ofacResult.decision})`}
@@ -364,23 +377,22 @@ export default function DashboardWalletsSecurityPage() {
         </div>
       </div>
 
-      {/* Security Audit Log */}
       {logs.length > 0 && (
-        <div className="rounded-2xl bg-white border border-stripe-border p-6 shadow-sm">
-          <h3 className="text-sm font-bold text-stripe-ink mb-3">
+        <div className="rounded-2xl bg-white border border-zh-border p-6 shadow-sm">
+          <h3 className="text-sm font-bold text-zh-obsidian mb-3">
             24-Hour Wallet Change Security Notification Audit Trail
           </h3>
           <div className="space-y-2 text-xs">
             {logs.map((l) => (
               <div
                 key={l.id}
-                className="rounded-lg bg-stripe-canvas border border-stripe-border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2"
+                className="rounded-lg bg-zh-canvas border border-zh-border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2"
               >
                 <div>
-                  <span className="font-bold uppercase text-stripe-ink mr-2">{l.chain}</span>
-                  <span className="font-mono text-stripe-slate">{l.new_address}</span>
+                  <span className="font-bold uppercase text-zh-obsidian mr-2">{l.chain}</span>
+                  <span className="font-mono text-zh-slate">{l.new_address}</span>
                 </div>
-                <div className="text-[11px] text-stripe-muted">
+                <div className="text-[11px] text-zh-muted">
                   2FA Verified: <strong>{l.totp_verified ? "Yes" : "Initial"}</strong> · Email Dispatched
                 </div>
               </div>
@@ -388,21 +400,21 @@ export default function DashboardWalletsSecurityPage() {
           </div>
         </div>
       )}
-      {/* Compliance Screening Audit Trail */}
+
       {screenings.length > 0 && (
-        <div className="rounded-2xl bg-white border border-stripe-border p-6 shadow-sm">
-          <h3 className="text-sm font-bold text-stripe-ink mb-3">
-            Sanctions Screening Audit Log (Fail-Closed)
+        <div className="rounded-2xl bg-white border border-zh-border p-6 shadow-sm">
+          <h3 className="text-sm font-bold text-zh-obsidian mb-3">
+            Immutable Compliance Screening Audit Log (3-Checkpoint Trail)
           </h3>
           <div className="space-y-2 text-xs">
             {screenings.slice(0, 12).map((s) => (
               <div
                 key={s.id}
-                className="rounded-lg bg-stripe-canvas border border-stripe-border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2"
+                className="rounded-lg bg-zh-canvas border border-zh-border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2"
               >
                 <div className="min-w-0">
                   <span
-                    className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold mr-2 ${
+                    className={`inline-block rounded px-1.5 py-0.5 font-mono text-[10px] font-bold mr-2 ${
                       s.decision === "ALLOW"
                         ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
                         : "bg-rose-50 text-rose-700 border border-rose-200"
@@ -410,10 +422,10 @@ export default function DashboardWalletsSecurityPage() {
                   >
                     {s.decision}
                   </span>
-                  <span className="font-semibold text-stripe-ink mr-2">{s.context}</span>
-                  <span className="font-mono text-stripe-slate break-all">{s.subject_address}</span>
+                  <span className="font-semibold text-zh-obsidian mr-2">{s.context}</span>
+                  <span className="font-mono text-zh-slate break-all">{s.subject_address}</span>
                 </div>
-                <div className="text-[11px] text-stripe-muted font-mono">
+                <div className="text-[11px] text-zh-muted font-mono">
                   {s.source} · {s.latency_ms}ms
                 </div>
               </div>

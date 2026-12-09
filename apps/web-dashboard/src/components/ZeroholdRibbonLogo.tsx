@@ -1,8 +1,8 @@
 /**
  * Zerohold mark — "Monochrome Knockout Twin Slabs".
  * Two identical parallelogram slabs offset along the diagonal; their overlap is knocked out
- * (even-odd fill) into a thin rhombus, like a seal / banknote guilloche cut.
- * Single path, single colour (Stripe Deep Navy #0A2540 by default).
+ * (even-odd fill) into a thin rhombus, like a seal or banknote guilloche cut.
+ * Single path, single color (Zerohold Obsidian #0A0F1C by default).
  */
 export const ZEROHOLD_MARK_PATH =
   "M10.81 25.52L21.72 5.52A1 1 0 0 1 22.59 5L34.32 5A1 1 0 0 1 35.19 6.48L24.28 26.48A1 1 0 0 1 23.41 27L11.68 27A1 1 0 0 1 10.81 25.52Z" +
@@ -17,7 +17,7 @@ export function ZeroholdRibbonLogo({
   watermark?: boolean;
   color?: string;
 }) {
-  const fill = color ?? (watermark ? "rgba(255, 255, 255, 0.9)" : "#0A2540");
+  const fill = color ?? (watermark ? "rgba(255, 255, 255, 0.9)" : "#0A0F1C");
   return (
     <svg
       width={size}

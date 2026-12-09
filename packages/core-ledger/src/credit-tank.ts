@@ -1,12 +1,13 @@
 import crypto from "node:crypto";
 import type { DbClientLike } from "@zerohold/db";
+import { MAX_PROTOCOL_FEE_BPS } from "./amount-fingerprint.js";
 
-export const STARTER_CREDIT_MICRO_USD = 5_000_000n; // $5.00 starter credit ($1,250 free Rail B GMV at 0.4%)
-export const LOW_CREDIT_ALERT_THRESHOLD_MICRO_USD = 2_000_000n; // $2.00 low balance warning threshold
+export const STARTER_CREDIT_MICRO_USD = 5_000_000n;
+export const LOW_CREDIT_ALERT_THRESHOLD_MICRO_USD = 2_000_000n;
 
 export function computeCreditFeeMicroUsd(amountUsdMicro: bigint, feeBps: number): bigint {
-  if (feeBps < 0 || feeBps > 200) {
-    throw new Error("Fee bps out of protocol bounds");
+  if (feeBps < 0 || feeBps > MAX_PROTOCOL_FEE_BPS) {
+    throw new Error(`Fee bps out of protocol bounds (0..${MAX_PROTOCOL_FEE_BPS})`);
   }
   return (amountUsdMicro * BigInt(feeBps)) / 10_000n;
 }
@@ -20,22 +21,25 @@ export function canUseDirectTransferRail(
   requiredFeeMicroUsd: bigint;
   reason?: string;
 } {
+  if (feeBps === 0) {
+    return { allowed: true, requiredFeeMicroUsd: 0n };
+  }
   const requiredFeeMicroUsd = computeCreditFeeMicroUsd(orderAmountMicroUsd, feeBps);
   if (creditBalanceMicroUsd < requiredFeeMicroUsd) {
     return {
       allowed: false,
       requiredFeeMicroUsd,
       reason:
-        "Merchant Credit Tank balance insufficient for Exchange Direct Transfer (Rail B). Web3 Wallet Connect (Rail A) remains 100% active without Credit.",
+        "Merchant Credit Tank balance insufficient for PROTOCOL_SPLIT Exchange Direct Transfer (Rail B). Switch to SAAS_DIRECT or use Web3 Wallet Connect (Rail A).",
     };
   }
   return { allowed: true, requiredFeeMicroUsd };
 }
 
 /**
- * Idempotently deducts 0.4% routing fee from Merchant Credit Tank when a Rail B (DIRECT_TRANSFER)
- * session reaches PAID status. Rail A (ROUTER_CONTRACT / SOLANA_ATOMIC) settles fee atomically
- * on-chain and consumes 0 Credit Tank balance.
+ * Idempotently deducts routing fee from Merchant Credit Tank ONLY when operating in opt-in
+ * PROTOCOL_SPLIT mode (`effectiveFeeBps > 0`) and a Rail B (DIRECT_TRANSFER) session reaches PAID.
+ * In default SAAS_DIRECT mode (`effectiveFeeBps === 0`), 0 Credit Tank balance is deducted.
  */
 export async function settleSessionCreditDeduction(
   client: DbClientLike,
@@ -54,10 +58,12 @@ export async function settleSessionCreditDeduction(
     status: string;
     credit_deducted: boolean;
     fee_bps: number;
+    fee_routing_mode: string;
     credit_balance_micro_usd: string;
   }>(
     `SELECT cs.id, cs.merchant_id, cs.amount_usd_micro::text, cs.rail::text, cs.status::text,
-            cs.credit_deducted, m.fee_bps, m.credit_balance_micro_usd::text
+            cs.credit_deducted, m.fee_bps, COALESCE(m.fee_routing_mode, 'SAAS_DIRECT') AS fee_routing_mode,
+            m.credit_balance_micro_usd::text
      FROM checkout_sessions cs
      JOIN merchants m ON m.id = cs.merchant_id
      WHERE cs.id = $1`,
@@ -70,7 +76,15 @@ export async function settleSessionCreditDeduction(
   }
 
   const currentBalance = BigInt(row.credit_balance_micro_usd);
-  if (row.status !== "PAID" || row.rail !== "DIRECT_TRANSFER" || row.credit_deducted) {
+  const effectiveFeeBps =
+    row.fee_routing_mode === "PROTOCOL_SPLIT" ? Math.min(MAX_PROTOCOL_FEE_BPS, row.fee_bps) : row.fee_bps;
+
+  if (
+    row.status !== "PAID" ||
+    row.rail !== "DIRECT_TRANSFER" ||
+    row.credit_deducted ||
+    effectiveFeeBps <= 0
+  ) {
     return {
       deducted: false,
       deductedMicroUsd: 0n,
@@ -79,7 +93,7 @@ export async function settleSessionCreditDeduction(
     };
   }
 
-  const feeMicroUsd = computeCreditFeeMicroUsd(BigInt(row.amount_usd_micro), row.fee_bps);
+  const feeMicroUsd = computeCreditFeeMicroUsd(BigInt(row.amount_usd_micro), effectiveFeeBps);
   const updatedMerchant = await client.query<{ credit_balance_micro_usd: string }>(
     `UPDATE merchants
      SET credit_balance_micro_usd = credit_balance_micro_usd - $1::bigint
@@ -105,7 +119,7 @@ export async function settleSessionCreditDeduction(
       sessionId,
       (-feeMicroUsd).toString(),
       balanceAfter.toString(),
-      `Rail B 0.${row.fee_bps / 10}% routing fee for session ${sessionId}`,
+      `Rail B ${(effectiveFeeBps / 100).toFixed(2)}% metering deduction for session ${sessionId}`,
     ],
   );
 
@@ -132,6 +146,19 @@ export async function topUpMerchantCreditTank(
   if (input.amountMicroUsd <= 0n) {
     throw new Error("Top-up amount must be positive");
   }
+  const cleanTxHash = input.txHash.trim();
+  if (!cleanTxHash) {
+    throw new Error("Verified on-chain transaction hash is required for Credit Tank top-up");
+  }
+  const existingTx = await client.query<{ id: string }>(
+    `SELECT id FROM credit_ledger_entries
+     WHERE lower(tx_hash) = lower($1) AND entry_type = 'TOPUP_ONCHAIN'
+     LIMIT 1`,
+    [cleanTxHash],
+  );
+  if (existingTx.rows.length > 0) {
+    throw new Error("Duplicate top-up transaction hash already credited");
+  }
   const updated = await client.query<{ credit_balance_micro_usd: string }>(
     `UPDATE merchants
      SET credit_balance_micro_usd = credit_balance_micro_usd + $1::bigint
@@ -154,7 +181,7 @@ export async function topUpMerchantCreditTank(
       input.merchantId,
       input.amountMicroUsd.toString(),
       balanceAfter.toString(),
-      `On-chain Credit Tank top-up via ZeroholdRouter`,
+      `On-chain SaaS Credit Tank top-up`,
       input.txHash,
     ],
   );

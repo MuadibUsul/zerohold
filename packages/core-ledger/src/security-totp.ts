@@ -80,33 +80,64 @@ export function computeTotpCode(
   return (binary % 1_000_000).toString().padStart(6, "0");
 }
 
-export function verifyTotpCode(
+export function verifyTotpCodeWithStep(
   secretBase32: string,
   code: string,
-  unixTimeSeconds = Math.floor(Date.now() / 1000),
-  windowSteps = 1,
-): boolean {
+  options?: {
+    unixTimeSeconds?: number;
+    windowSteps?: number;
+    lastUsedStep?: bigint | null;
+  },
+): { valid: boolean; matchedStep: bigint | null } {
   const normalized = code.trim();
-  if (!/^\d{6}$/.test(normalized)) return false;
+  if (!/^\d{6}$/.test(normalized)) return { valid: false, matchedStep: null };
+
+  const unixTimeSeconds = options?.unixTimeSeconds ?? Math.floor(Date.now() / 1000);
+  const windowSteps = options?.windowSteps ?? 1;
+  const lastUsedStep = options?.lastUsedStep ?? null;
+
   for (let w = -windowSteps; w <= windowSteps; w++) {
-    const candidate = computeTotpCode(secretBase32, unixTimeSeconds + w * 30);
+    const stepTs = unixTimeSeconds + w * 30;
+    const stepCounter = BigInt(Math.floor(stepTs / 30));
+    // RFC 6238 §5.2 anti-replay: reject any time-step already consumed
+    if (lastUsedStep !== null && stepCounter <= lastUsedStep) {
+      continue;
+    }
+    const candidate = computeTotpCode(secretBase32, stepTs);
     if (
       crypto.timingSafeEqual(
         Buffer.from(candidate, "utf8"),
         Buffer.from(normalized, "utf8"),
       )
     ) {
-      return true;
+      return { valid: true, matchedStep: stepCounter };
     }
   }
-  return false;
+  return { valid: false, matchedStep: null };
 }
 
+export function verifyTotpCode(
+  secretBase32: string,
+  code: string,
+  unixTimeSeconds = Math.floor(Date.now() / 1000),
+  windowSteps = 1,
+): boolean {
+  return verifyTotpCodeWithStep(secretBase32, code, { unixTimeSeconds, windowSteps }).valid;
+}
+
+export const INSECURE_DEV_AES_KEY_HEX =
+  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 function getAesKey(encryptionKeyHex?: string): Buffer {
-  const hex =
-    encryptionKeyHex ??
-    process.env.ENCRYPTION_KEY_HEX ??
-    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  const envHex = encryptionKeyHex ?? process.env.ENCRYPTION_KEY_HEX;
+  if (process.env.NODE_ENV === "production") {
+    if (!envHex || envHex.toLowerCase() === INSECURE_DEV_AES_KEY_HEX) {
+      throw new Error(
+        "SECURITY FATAL (HIGH-03): ENCRYPTION_KEY_HEX must be explicitly set to a unique 32-byte secret in production.",
+      );
+    }
+  }
+  const hex = envHex ?? INSECURE_DEV_AES_KEY_HEX;
   const buf = Buffer.from(hex, "hex");
   if (buf.length !== 32) {
     return crypto.createHash("sha256").update(hex, "utf8").digest();
@@ -148,14 +179,14 @@ export function generateMerchantApiKeys(mode: "live" | "test" = "live"): {
   apiKeySha256: string;
   webhookSecret: string;
 } {
-  const publishableKey = `pk_${mode}_${crypto.randomBytes(18).toString("hex")}`;
-  const secretKey = `sk_${mode}_${crypto.randomBytes(24).toString("hex")}`;
-  const webhookSecret = `whsec_${crypto.randomBytes(24).toString("hex")}`;
+  const publishableKey = `zh_pk_${mode}_${crypto.randomBytes(18).toString("hex")}`;
+  const secretKey = `zh_mk_${mode}_${crypto.randomBytes(24).toString("hex")}`;
+  const webhookSecret = `zh_whsec_${crypto.randomBytes(24).toString("hex")}`;
   const apiKeySha256 = crypto.createHash("sha256").update(secretKey, "utf8").digest("hex");
   return {
     publishableKey,
     secretKey,
-    apiKeyPrefix: secretKey.slice(0, 16),
+    apiKeyPrefix: secretKey.slice(0, 18),
     apiKeySha256,
     webhookSecret,
   };

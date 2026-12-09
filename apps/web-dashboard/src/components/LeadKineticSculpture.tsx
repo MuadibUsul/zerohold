@@ -3,9 +3,9 @@
 import { useEffect, useRef } from "react";
 
 /**
- * Lead Bank (lead.bank / Lusion) inspired 3D isometric kinetic geometric sculpture:
- * Unobstructed CAD viewport rendering stacked architectural ledger slabs,
- * #635BFF electric ultramarine orbital rail, and live 99.6% / 0.4% split nodes.
+ * Precision Minimalist 3D isometric kinetic geometric sculpture:
+ * CAD viewport rendering stacked architectural ledger slabs,
+ * #10B981 emerald orbital rail, and live direct-settlement telemetry nodes.
  */
 export function LeadKineticSculpture() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -127,9 +127,8 @@ export function LeadKineticSculpture() {
 
       ctx.clearRect(0, 0, w, h);
 
-      // Ambient #635BFF center glow
       const grad = ctx.createRadialGradient(cx, cy, 8, cx, cy, 130);
-      grad.addColorStop(0, "rgba(43, 10, 255, 0.14)");
+      grad.addColorStop(0, "rgba(16, 185, 129, 0.16)");
       grad.addColorStop(1, "rgba(255, 255, 255, 0)");
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, w, h);
@@ -137,7 +136,6 @@ export function LeadKineticSculpture() {
       const rotY = 0.65 + Math.sin(t * 0.55) * 0.25 + pointerX;
       const rotX = 0.5 + Math.cos(t * 0.4) * 0.06 + pointerY;
 
-      // Orbiting #635BFF telemetry ellipse
       ctx.beginPath();
       for (let i = 0; i <= 72; i++) {
         const ang = (i / 72) * Math.PI * 2;
@@ -153,11 +151,10 @@ export function LeadKineticSculpture() {
         if (i === 0) ctx.moveTo(p.px, p.py);
         else ctx.lineTo(p.px, p.py);
       }
-      ctx.strokeStyle = "rgba(43, 10, 255, 0.36)";
+      ctx.strokeStyle = "rgba(16, 185, 129, 0.38)";
       ctx.lineWidth = 1.25;
       ctx.stroke();
 
-      // 3 Stacked Isometric Architectural Slabs
       const slabs = [
         { y: 34, size: 76, h: 7, active: false },
         { y: 2, size: 64, h: 8, active: true },
@@ -176,16 +173,15 @@ export function LeadKineticSculpture() {
           rotX,
           cx,
           cy,
-          s.active ? "#635BFF" : "rgba(7, 2, 29, 0.34)",
-          s.active ? "rgba(43, 10, 255, 0.14)" : "rgba(255, 255, 255, 0.88)",
+          s.active ? "#10B981" : "rgba(10, 15, 28, 0.34)",
+          s.active ? "rgba(16, 185, 129, 0.14)" : "rgba(255, 255, 255, 0.88)",
           s.active ? 1.7 : 1.15,
         );
       });
 
-      // Flowing atomic split packets + crisp labels
       const nodes = [
-        { offset: 0, label: "99.6% → COLD WALLET", primary: true },
-        { offset: Math.PI, label: "0.4% → TECH RAIL", primary: false },
+        { offset: 0, label: "100% → MERCHANT WALLET", primary: true },
+        { offset: Math.PI, label: "0.00 CONTRACT CUSTODY", primary: false },
       ];
       for (const n of nodes) {
         const ang = t * 0.8 + n.offset;
@@ -200,12 +196,12 @@ export function LeadKineticSculpture() {
         );
         ctx.beginPath();
         ctx.arc(pt.px, pt.py, 4.2, 0, Math.PI * 2);
-        ctx.fillStyle = n.primary ? "#635BFF" : "#0A2540";
+        ctx.fillStyle = n.primary ? "#059669" : "#0A0F1C";
         ctx.fill();
 
         ctx.font = "600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-        ctx.fillStyle = n.primary ? "#635BFF" : "#0A2540";
-        const textX = pt.px > cx ? pt.px - 96 : pt.px + 8;
+        ctx.fillStyle = n.primary ? "#059669" : "#0A0F1C";
+        const textX = pt.px > cx ? pt.px - 108 : pt.px + 8;
         ctx.fillText(n.label, textX, pt.py - 7);
       }
 
@@ -224,7 +220,7 @@ export function LeadKineticSculpture() {
     <canvas
       ref={canvasRef}
       className="w-full h-full block select-none"
-      aria-label="3D Zero-Custody Atomic Split Kinetic Sculpture"
+      aria-label="3D Zero-Custody Direct Settlement Kinetic Sculpture"
     />
   );
 }

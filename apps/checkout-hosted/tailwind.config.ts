@@ -5,21 +5,22 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        stripe: {
-          blurple: "#635BFF",
-          blurpleDark: "#5851EA",
-          ink: "#0A2540",
-          slate: "#425466",
-          muted: "#697386",
-          canvas: "#F6F9FC",
-          border: "#E3E8EE",
-          cyan: "#00D4FF",
-          emerald: "#09825D",
+        zh: {
+          obsidian: "#0A0F1C",
+          obsidianLight: "#1E293B",
+          slate: "#334155",
+          muted: "#64748B",
+          canvas: "#F8FAFC",
+          border: "#E2E8F0",
+          emerald: "#10B981",
+          emeraldDark: "#059669",
+          emeraldSoft: "#ECFDF5",
+          cyan: "#06B6D4",
         },
       },
       boxShadow: {
-        "stripe-checkout":
-          "0 13px 27px -5px rgba(50, 50, 93, 0.10), 0 8px 16px -8px rgba(0, 0, 0, 0.08)",
+        "zh-checkout":
+          "0 12px 26px -6px rgba(10, 15, 28, 0.09), 0 6px 14px -6px rgba(10, 15, 28, 0.06)",
       },
     },
   },
