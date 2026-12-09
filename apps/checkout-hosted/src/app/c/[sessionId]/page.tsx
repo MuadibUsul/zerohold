@@ -3,6 +3,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useParams } from "next/navigation";
 import { renderSVG } from "uqr";
+import type { Address, Hex } from "viem";
+import {
+  connectEvmBrowserWallet,
+  connectSolanaBrowserWallet,
+  executeEvmRouterPayment,
+  executeSolanaAtomicPayment,
+} from "@/lib/wallet-pay";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
 const MARKETING_URL = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://zeroholdpay.com").replace(/\/$/, "");
@@ -70,6 +77,7 @@ interface SessionDetail {
   cancel_url: string;
   expires_at: string;
   paid_at: string | null;
+  is_demo_sandbox?: boolean;
   available_tokens: TokenOption[];
   payments: Array<{
     tx_hash: string;
@@ -152,7 +160,10 @@ export default function HostedCheckoutSessionPage() {
   const [selectedChain, setSelectedChain] = useState<"base" | "arbitrum" | "solana" | "polygon" | "bsc">("base");
   const [selectedToken, setSelectedToken] = useState<string>("USDC");
   const [activeTab, setActiveTab] = useState<"WALLET_A" | "EXCHANGE_B">("WALLET_A");
-  const [payerAddress, setPayerAddress] = useState<string>("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
+  const [payerAddress, setPayerAddress] = useState<string>("");
+  const [connectedEvmWallet, setConnectedEvmWallet] = useState<Address | null>(null);
+  const [connectedSolanaWallet, setConnectedSolanaWallet] = useState<string | null>(null);
+  const [broadcastTxHash, setBroadcastTxHash] = useState<string | null>(null);
   const [crossChainOrigin, setCrossChainOrigin] = useState<string>("");
 
   const [routerQuote, setRouterQuote] = useState<RouterQuoteResponse | null>(null);
@@ -170,6 +181,9 @@ export default function HostedCheckoutSessionPage() {
     if (!res.ok) return;
     const data = (await res.json()) as SessionDetail;
     setSession(data);
+    setPayerAddress((prev) =>
+      prev || (data.is_demo_sandbox ? "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" : ""),
+    );
     const diff = Math.max(
       0,
       Math.floor((new Date(data.expires_at).getTime() - Date.now()) / 1000),
@@ -300,10 +314,112 @@ export default function HostedCheckoutSessionPage() {
     }
   }
 
+  async function handleConnectBrowserWallet() {
+    setActionError(null);
+    try {
+      if (selectedChain === "solana") {
+        const solPk = await connectSolanaBrowserWallet();
+        setConnectedSolanaWallet(solPk);
+      } else {
+        const evmAddr = await connectEvmBrowserWallet(selectedChain);
+        setConnectedEvmWallet(evmAddr);
+        setPayerAddress(evmAddr);
+      }
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function handleWalletOneClickPay() {
     setActionError(null);
     setPaySubmitting(true);
     try {
+      const isLiveMode =
+        !session?.is_demo_sandbox ||
+        (selectedChain === "solana" ? Boolean(connectedSolanaWallet) : Boolean(connectedEvmWallet));
+
+      if (isLiveMode) {
+        if (selectedChain === "solana") {
+          const activeSolBuyer = connectedSolanaWallet ?? (await connectSolanaBrowserWallet());
+          setConnectedSolanaWallet(activeSolBuyer);
+
+          const quoteRes = await fetch(`${API_URL}/v1/checkout/sessions/${sessionId}/quote-router`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              chain: "solana",
+              token_symbol: selectedToken,
+              payer_address: activeSolBuyer,
+              use_live_blockhash: true,
+            }),
+          });
+          const quoteData = (await quoteRes.json()) as RouterQuoteResponse & {
+            error?: { message?: string };
+          };
+          if (!quoteRes.ok || !quoteData.serialized_transaction_base64) {
+            throw new Error(quoteData.error?.message ?? "Failed to build Solana transaction");
+          }
+          setRouterQuote(quoteData);
+
+          const { signature } = await executeSolanaAtomicPayment({
+            serializedTransactionBase64: quoteData.serialized_transaction_base64,
+          });
+          setBroadcastTxHash(signature);
+          await fetchSession();
+          return;
+        }
+
+        const activeEvmPayer =
+          connectedEvmWallet ?? (await connectEvmBrowserWallet(selectedChain));
+        setConnectedEvmWallet(activeEvmPayer);
+        setPayerAddress(activeEvmPayer);
+
+        const quoteRes = await fetch(`${API_URL}/v1/checkout/sessions/${sessionId}/quote-router`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            chain: selectedChain,
+            token_symbol: selectedToken,
+            payer_address: activeEvmPayer,
+            source_chain: crossChainOrigin || undefined,
+          }),
+        });
+        const quoteData = (await quoteRes.json()) as RouterQuoteResponse & {
+          error?: { message?: string };
+        };
+        if (
+          !quoteRes.ok ||
+          !quoteData.router_address ||
+          !quoteData.token_address ||
+          !quoteData.signature ||
+          !quoteData.quote
+        ) {
+          throw new Error(quoteData.error?.message ?? "Compliance screening or quote verification failed");
+        }
+        setRouterQuote(quoteData);
+
+        const { txHash } = await executeEvmRouterPayment({
+          chainKey: selectedChain,
+          payerAddress: activeEvmPayer,
+          routerAddress: quoteData.router_address as Address,
+          tokenAddress: quoteData.token_address as Address,
+          supportsEip2612Permit: Boolean(quoteData.supports_eip2612_permit),
+          quoteSignature: quoteData.signature as Hex,
+          quote: {
+            sessionId: quoteData.quote.sessionId as Hex,
+            merchant: quoteData.quote.merchant as Address,
+            token: quoteData.quote.token as Address,
+            totalAmount: quoteData.quote.totalAmount,
+            feeAmount: quoteData.quote.feeAmount,
+            deadline: quoteData.quote.deadline,
+          },
+        });
+        setBroadcastTxHash(txHash);
+        await fetchSession();
+        return;
+      }
+
+      // Local Demo Sandbox fallback (only when session.is_demo_sandbox === true and no wallet connected)
       const quoteRes = await fetch(`${API_URL}/v1/checkout/sessions/${sessionId}/quote-router`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -698,36 +814,82 @@ export default function HostedCheckoutSessionPage() {
               {/* RAIL A: WEB3 WALLET 1-CLICK (EIP-2612 PERMIT / SOLANA DIRECT SPL) */}
               {activeTab === "WALLET_A" && (
                 <div className="rounded-2xl border border-zh-border bg-white p-5 shadow-zh-checkout space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-zh-canvas border border-zh-border px-3.5 py-2.5 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`h-2 w-2 rounded-full shrink-0 ${
+                          (selectedChain === "solana" ? connectedSolanaWallet : connectedEvmWallet)
+                            ? "bg-zh-emerald"
+                            : "bg-slate-300"
+                        }`}
+                      />
+                      <span className="font-mono text-zh-obsidian truncate">
+                        {selectedChain === "solana"
+                          ? connectedSolanaWallet
+                            ? `Wallet: ${connectedSolanaWallet.slice(0, 6)}…${connectedSolanaWallet.slice(-4)}`
+                            : "Solana Wallet Not Connected"
+                          : connectedEvmWallet
+                            ? `Wallet: ${connectedEvmWallet.slice(0, 6)}…${connectedEvmWallet.slice(-4)}`
+                            : "EVM Browser Wallet Not Connected"}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleConnectBrowserWallet}
+                      className="rounded-lg bg-white hover:bg-zh-emeraldSoft border border-zh-border hover:border-zh-emerald px-3 py-1 font-semibold text-zh-obsidian transition"
+                    >
+                      {(selectedChain === "solana" ? connectedSolanaWallet : connectedEvmWallet)
+                        ? "Switch Wallet"
+                        : selectedChain === "solana"
+                          ? "Connect Phantom / Solflare"
+                          : "Connect Browser Wallet"}
+                    </button>
+                  </div>
+
+                  {broadcastTxHash && (
+                    <div className="rounded-xl bg-zh-emeraldSoft border border-emerald-200 p-3.5 text-xs text-emerald-950 space-y-1">
+                      <div className="font-semibold">
+                        ✓ On-chain transaction broadcast — awaiting {session.required_confirmations} confirmations
+                      </div>
+                      <div className="font-mono text-[11px] break-all text-zh-emeraldDark">
+                        Tx: {broadcastTxHash}
+                      </div>
+                    </div>
+                  )}
+
                   {selectedChain !== "solana" && (
                     <div>
                       <div className="flex items-center justify-between mb-1.5">
                         <label className="text-xs font-medium text-zh-slate">
-                          Connected Payer Wallet (Sanctions &amp; KYT Pre-Check)
+                          Payer Wallet Address (Sanctions &amp; KYT Pre-Check)
                         </label>
-                        <div className="flex items-center gap-2 text-[11px]">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPayerAddress("0x8589427373D6D84E98730D7795D8f6f8731FDA16")
-                            }
-                            className="text-amber-700 hover:underline"
-                          >
-                            Test OFAC Blocked Wallet
-                          </button>
-                          <span className="text-slate-300">|</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPayerAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
-                            }
-                            className="text-zh-emeraldDark hover:underline"
-                          >
-                            Clean Wallet
-                          </button>
-                        </div>
+                        {session.is_demo_sandbox && (
+                          <div className="flex items-center gap-2 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPayerAddress("0x8589427373D6D84E98730D7795D8f6f8731FDA16")
+                              }
+                              className="text-amber-700 hover:underline"
+                            >
+                              Test OFAC Blocked Wallet
+                            </button>
+                            <span className="text-slate-300">|</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPayerAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
+                              }
+                              className="text-zh-emeraldDark hover:underline"
+                            >
+                              Clean Wallet
+                            </button>
+                          </div>
+                        )}
                       </div>
                       <input
                         type="text"
+                        placeholder="Connect wallet above or paste 0x... address"
                         value={payerAddress}
                         onChange={(e) => setPayerAddress(e.target.value)}
                         className="w-full rounded-lg border border-zh-border px-3 py-2 text-xs font-mono text-zh-obsidian focus:outline-none focus:ring-2 focus:ring-zh-emerald/30 focus:border-zh-emerald"
@@ -961,49 +1123,51 @@ export default function HostedCheckoutSessionPage() {
                 )}
               </div>
 
-              {/* SANDBOX ON-CHAIN SIMULATOR BAR */}
-              <div className="mt-5 rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4">
-                <div className="flex items-center justify-between mb-2.5">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-zh-slate">
-                    Sandbox On-Chain Indexer Simulator
-                  </span>
-                  <span className="text-[10px] text-zh-muted">Drives real DB &amp; Webhooks</span>
+              {/* SANDBOX ON-CHAIN SIMULATOR BAR (Strictly hidden in production & for live merchants) */}
+              {session.is_demo_sandbox && (
+                <div className="mt-5 rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4">
+                  <div className="flex items-center justify-between mb-2.5">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-zh-slate">
+                      Sandbox On-Chain Indexer Simulator
+                    </span>
+                    <span className="text-[10px] text-zh-muted">Demo Workspace Only</span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <button
+                      type="button"
+                      disabled={paySubmitting}
+                      onClick={() => runChainSimulation("STEP_DETECT")}
+                      className="rounded-lg bg-white border border-zh-border hover:border-zh-obsidian px-2.5 py-2 text-[11px] font-medium text-zh-obsidian transition"
+                    >
+                      1. Detect Tx (1/{session.required_confirmations})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={paySubmitting}
+                      onClick={() => runChainSimulation("INSTANT_FINALIZE")}
+                      className="rounded-lg bg-zh-emeraldDark hover:bg-emerald-700 px-2.5 py-2 text-[11px] font-semibold text-white transition"
+                    >
+                      2. Finalize PAID ✓
+                    </button>
+                    <button
+                      type="button"
+                      disabled={paySubmitting}
+                      onClick={() => runChainSimulation("REORG_ROLLBACK")}
+                      className="rounded-lg bg-white border border-zh-border hover:border-amber-500 px-2.5 py-2 text-[11px] font-medium text-amber-800 transition"
+                    >
+                      Simulate Reorg
+                    </button>
+                    <button
+                      type="button"
+                      disabled={paySubmitting}
+                      onClick={() => runChainSimulation("UNDERPAID")}
+                      className="rounded-lg bg-white border border-zh-border hover:border-red-400 px-2.5 py-2 text-[11px] font-medium text-red-700 transition"
+                    >
+                      Simulate Underpaid
+                    </button>
+                  </div>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  <button
-                    type="button"
-                    disabled={paySubmitting}
-                    onClick={() => runChainSimulation("STEP_DETECT")}
-                    className="rounded-lg bg-white border border-zh-border hover:border-zh-obsidian px-2.5 py-2 text-[11px] font-medium text-zh-obsidian transition"
-                  >
-                    1. Detect Tx (1/{session.required_confirmations})
-                  </button>
-                  <button
-                    type="button"
-                    disabled={paySubmitting}
-                    onClick={() => runChainSimulation("INSTANT_FINALIZE")}
-                    className="rounded-lg bg-zh-emeraldDark hover:bg-emerald-700 px-2.5 py-2 text-[11px] font-semibold text-white transition"
-                  >
-                    2. Finalize PAID ✓
-                  </button>
-                  <button
-                    type="button"
-                    disabled={paySubmitting}
-                    onClick={() => runChainSimulation("REORG_ROLLBACK")}
-                    className="rounded-lg bg-white border border-zh-border hover:border-amber-500 px-2.5 py-2 text-[11px] font-medium text-amber-800 transition"
-                  >
-                    Simulate Reorg
-                  </button>
-                  <button
-                    type="button"
-                    disabled={paySubmitting}
-                    onClick={() => runChainSimulation("UNDERPAID")}
-                    className="rounded-lg bg-white border border-zh-border hover:border-red-400 px-2.5 py-2 text-[11px] font-medium text-red-700 transition"
-                  >
-                    Simulate Underpaid
-                  </button>
-                </div>
-              </div>
+              )}
             </>
           )}
         </div>

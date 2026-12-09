@@ -5,7 +5,7 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { cors } from "hono/cors";
 import { createPublicClient, decodeEventLog, http, isAddress, type Address, type Hex } from "viem";
 import { arbitrum, base, bsc, polygon } from "viem/chains";
-import { Keypair, PublicKey } from "@solana/web3.js";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import {
   buildOtpAuthUri,
   canUseDirectTransferRail,
@@ -1903,6 +1903,7 @@ export function createApiApp(
       expires_at: s.expires_at,
       paid_at: s.paid_at,
       created_at: s.created_at,
+      is_demo_sandbox: isDemoSandboxEnabled && s.merchant_id === DEMO_MERCHANT_ID,
       available_wallets: wallets.rows,
       available_tokens: tokens.rows,
       payments: payments.rows,
@@ -1919,7 +1920,9 @@ export function createApiApp(
       chain: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
       token_symbol: string;
       payer_address?: string;
-      source_chain?: string; // Phase 3 Any-Chain Flash Relay option
+      recent_blockhash?: string;
+      use_live_blockhash?: boolean;
+      source_chain?: string;
     };
 
     const res = await db.query<{
@@ -2038,8 +2041,44 @@ export function createApiApp(
         ? new PublicKey(body.payer_address)
         : Keypair.generate().publicKey;
 
+      let resolvedBlockhash: string;
+      if (body.recent_blockhash && body.recent_blockhash.trim()) {
+        try {
+          resolvedBlockhash = new PublicKey(body.recent_blockhash.trim()).toBase58();
+        } catch {
+          return c.json({ error: { message: "Invalid Solana Base58 recent_blockhash" } }, 400);
+        }
+      } else if (isProd || body.use_live_blockhash) {
+        const solRpc = process.env.SOLANA_RPC_PRIMARY ?? "https://api.mainnet-beta.solana.com";
+        try {
+          const solConn = new Connection(solRpc, "confirmed");
+          const latest = await Promise.race([
+            solConn.getLatestBlockhash("confirmed"),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error("Solana RPC getLatestBlockhash timeout")), 3_000),
+            ),
+          ]);
+          resolvedBlockhash = latest.blockhash;
+        } catch (err: unknown) {
+          if (isProd) {
+            return c.json(
+              {
+                error: {
+                  code: "solana_rpc_unavailable",
+                  message: `Unable to fetch live Solana blockhash: ${err instanceof Error ? err.message : String(err)}`,
+                },
+              },
+              503,
+            );
+          }
+          resolvedBlockhash = Keypair.generate().publicKey.toBase58();
+        }
+      } else {
+        resolvedBlockhash = Keypair.generate().publicKey.toBase58();
+      }
+
       const vtx = await buildSolanaAtomicSplitTransaction({
-        recentBlockhash: Keypair.generate().publicKey.toBase58(),
+        recentBlockhash: resolvedBlockhash,
         buyer: buyerPubkey,
         merchantWallet: new PublicKey(row.wallet_address),
         platformFeeWallet: feeRaw > 0n ? new PublicKey(PLATFORM_SOLANA_FEE_WALLET) : undefined,
@@ -2088,6 +2127,7 @@ export function createApiApp(
         merchant_net_raw_amount: merchantNetRaw.toString(),
         fee_raw_amount: feeRaw.toString(),
         display_amount: formatTokenRaw(totalRaw, row.decimals, 2, 4),
+        recent_blockhash: resolvedBlockhash,
         solana_reference_pubkey: refPubkey.toBase58(),
         serialized_transaction_base64: Buffer.from(vtx.serialize()).toString("base64"),
       });

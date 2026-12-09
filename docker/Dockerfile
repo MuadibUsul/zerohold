@@ -17,6 +17,14 @@ COPY packages/sdk-node/package.json ./packages/sdk-node/
 RUN pnpm install --frozen-lockfile
 
 FROM deps AS builder
+ARG NEXT_PUBLIC_SITE_URL=https://zeroholdpay.com
+ARG NEXT_PUBLIC_DASHBOARD_URL=https://zeroholdpay.com
+ARG NEXT_PUBLIC_CHECKOUT_URL=https://checkout.zeroholdpay.com
+ARG NEXT_PUBLIC_API_URL=https://api.zeroholdpay.com
+ENV NEXT_PUBLIC_SITE_URL=${NEXT_PUBLIC_SITE_URL}
+ENV NEXT_PUBLIC_DASHBOARD_URL=${NEXT_PUBLIC_DASHBOARD_URL}
+ENV NEXT_PUBLIC_CHECKOUT_URL=${NEXT_PUBLIC_CHECKOUT_URL}
+ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
 COPY . .
 RUN pnpm build
 

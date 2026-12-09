@@ -1,5 +1,6 @@
 import { arbitrum, base, bsc, polygon } from "viem/chains";
 import type { Address } from "viem";
+import { resolveFeeRoutingMode } from "@zerohold/core-ledger";
 import { createDbPool, runMigrations, seedSupportedTokens } from "@zerohold/db";
 import { EvmChainIndexer } from "./evm-indexer.js";
 import { SolanaReferenceIndexer } from "./solana-indexer.js";
@@ -10,11 +11,12 @@ const PLACEHOLDER_SOLANA_WALLET = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin"
 async function startStandaloneWorker() {
   if (
     process.env.NODE_ENV === "production" &&
+    resolveFeeRoutingMode() === "PROTOCOL_SPLIT" &&
     (!process.env.PLATFORM_SOLANA_FEE_WALLET ||
       process.env.PLATFORM_SOLANA_FEE_WALLET === PLACEHOLDER_SOLANA_WALLET)
   ) {
     throw new Error(
-      "SECURITY FATAL (HIGH-03): PLATFORM_SOLANA_FEE_WALLET must be explicitly set in production.",
+      "SECURITY FATAL (HIGH-03): PLATFORM_SOLANA_FEE_WALLET must be explicitly set when FEE_ROUTING_MODE=PROTOCOL_SPLIT in production.",
     );
   }
 
@@ -76,7 +78,9 @@ async function startStandaloneWorker() {
 
   const solanaIndexer = new SolanaReferenceIndexer(
     db,
-    process.env.PLATFORM_SOLANA_FEE_WALLET ?? PLACEHOLDER_SOLANA_WALLET,
+    resolveFeeRoutingMode() === "PROTOCOL_SPLIT"
+      ? (process.env.PLATFORM_SOLANA_FEE_WALLET ?? PLACEHOLDER_SOLANA_WALLET)
+      : undefined,
   );
 
   const webhookEngine = new WebhookDeliveryEngine(db);

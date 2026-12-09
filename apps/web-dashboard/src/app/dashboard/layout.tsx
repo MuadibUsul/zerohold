@@ -167,14 +167,18 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   async function handleQuickCreateSession(e: React.FormEvent) {
     e.preventDefault();
+    const dashboardOrigin =
+      typeof window !== "undefined"
+        ? window.location.origin
+        : (process.env.NEXT_PUBLIC_DASHBOARD_URL ?? process.env.NEXT_PUBLIC_SITE_URL ?? "https://zeroholdpay.com").replace(/\/$/, "");
     const res = await apiFetch<{ url: string }>("/v1/checkout/sessions", {
       method: "POST",
       body: JSON.stringify({
         amount_usd: csAmount,
         description: csDesc,
         client_reference_id: csRef,
-        success_url: "http://localhost:3000/dashboard/payments",
-        cancel_url: "http://localhost:3000/dashboard",
+        success_url: `${dashboardOrigin}/dashboard/payments`,
+        cancel_url: `${dashboardOrigin}/dashboard`,
       }),
     });
     setCreatedCheckoutUrl(res.url);

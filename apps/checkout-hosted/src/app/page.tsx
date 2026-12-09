@@ -4,6 +4,11 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
+const DASHBOARD_URL = (
+  process.env.NEXT_PUBLIC_DASHBOARD_URL ??
+  process.env.NEXT_PUBLIC_SITE_URL ??
+  "http://localhost:3000"
+).replace(/\/$/, "");
 
 export default function CheckoutIndexPage() {
   const router = useRouter();
@@ -78,7 +83,7 @@ export default function CheckoutIndexPage() {
 
         <div className="mt-6 pt-5 border-t border-zh-border flex items-center justify-between text-xs text-zh-muted">
           <span>0% Funds Custody · SAAS_DIRECT 0 bps</span>
-          <a href="http://localhost:3000" className="text-zh-emeraldDark hover:underline font-medium">
+          <a href={`${DASHBOARD_URL}/dashboard`} className="text-zh-emeraldDark hover:underline font-medium">
             Merchant Console →
           </a>
         </div>

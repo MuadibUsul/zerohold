@@ -15,7 +15,7 @@ export class SolanaReferenceIndexer {
 
   constructor(
     private readonly db: DbPoolLike,
-    private readonly platformFeeWalletBase58: string,
+    private readonly platformFeeWalletBase58?: string,
     rpcUrl = process.env.SOLANA_RPC_PRIMARY ?? "https://api.mainnet-beta.solana.com",
     injectedConnection?: Pick<Connection, "getSignaturesForAddress" | "getTransaction">,
     private readonly screeningOptions?: ScreenAddressOptions,
@@ -60,7 +60,9 @@ export class SolanaReferenceIndexer {
         expectedMint: new PublicKey(row.token_address),
         expectedMerchantWallet: new PublicKey(row.merchant_recipient_address),
         expectedPlatformFeeWallet:
-          expectedFeeRaw > 0n ? new PublicKey(this.platformFeeWalletBase58) : undefined,
+          expectedFeeRaw > 0n && this.platformFeeWalletBase58
+            ? new PublicKey(this.platformFeeWalletBase58)
+            : undefined,
         expectedTotalRaw: BigInt(row.expected_raw_amount),
         expectedFeeRaw,
       });

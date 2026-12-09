@@ -6,7 +6,7 @@ import { LeadWebGLBackdrop } from "@/components/LeadWebGLBackdrop";
 import { MosikenBadge } from "@/components/MosikenBadge";
 import { ZeroholdRibbonLogo } from "@/components/ZeroholdRibbonLogo";
 import { HomeFaq } from "@/components/HomeFaq";
-import { API_URL } from "@/lib/api";
+import { API_URL, CHECKOUT_URL } from "@/lib/api";
 
 const HERO_WORDS = ["Infrastructure", "Routing", "Settlement", "Agentic Rails"] as const;
 
@@ -716,8 +716,8 @@ export default function ZeroholdHomePage() {
                       { label: "API keys & webhooks", href: "/dashboard/developers" },
                       { label: "HTTP 402 gateway", href: "/dashboard/x402" },
                       { label: "SaaS billing sandbox", href: "/demo/saas-billing" },
-                      { label: "Hosted checkout", href: "http://localhost:3001" },
-                      { label: "Gateway health", href: "http://localhost:4000/health" },
+                      { label: "Hosted checkout", href: CHECKOUT_URL },
+                      { label: "Gateway health", href: `${API_URL}/health` },
                     ],
                   },
                   {
