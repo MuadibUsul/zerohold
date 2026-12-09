@@ -7,6 +7,7 @@ import type { Address, Hex } from "viem";
 import {
   connectEvmBrowserWallet,
   connectSolanaBrowserWallet,
+  executeEvmDirectTransferPayment,
   executeEvmRouterPayment,
   executeSolanaAtomicPayment,
 } from "@/lib/wallet-pay";
@@ -397,6 +398,37 @@ export default function HostedCheckoutSessionPage() {
           throw new Error(quoteData.error?.message ?? "Compliance screening or quote verification failed");
         }
         setRouterQuote(quoteData);
+
+        if (
+          quoteData.router_address.toLowerCase() === "0x0000000000000000000000000000000000000000" &&
+          BigInt(quoteData.quote.feeAmount) === 0n
+        ) {
+          const directRes = await fetch(`${API_URL}/v1/checkout/sessions/${sessionId}/lock-direct`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              chain: selectedChain,
+              token_symbol: selectedToken,
+            }),
+          });
+          const directData = (await directRes.json()) as DirectLockResponse & {
+            error?: { message?: string };
+          };
+          if (!directRes.ok || !directData.expected_raw_amount) {
+            throw new Error(directData.error?.message ?? "Failed to lock direct settlement fingerprint");
+          }
+          setDirectLock(directData);
+          const { txHash } = await executeEvmDirectTransferPayment({
+            chainKey: selectedChain,
+            payerAddress: activeEvmPayer,
+            tokenAddress: directData.token_address as Address,
+            merchantAddress: directData.merchant_address as Address,
+            rawAmount: directData.expected_raw_amount,
+          });
+          setBroadcastTxHash(txHash);
+          await fetchSession();
+          return;
+        }
 
         const { txHash } = await executeEvmRouterPayment({
           chainKey: selectedChain,

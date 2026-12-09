@@ -68,6 +68,7 @@ const ERC20_PERMIT_ABI = parseAbi([
   "function nonces(address owner) view returns (uint256)",
   "function allowance(address owner, address spender) view returns (uint256)",
   "function approve(address spender, uint256 value) returns (bool)",
+  "function transfer(address to, uint256 value) returns (bool)",
 ]);
 
 const ZEROHOLD_ROUTER_ABI = [
@@ -376,6 +377,43 @@ export async function executeEvmRouterPayment(params: {
   });
 
   return { txHash, mode: "APPROVE_AND_PAY" };
+}
+
+/**
+ * Zero-router 1-click ERC-20 transfer for SAAS_DIRECT (0 bps) mode when no on-chain
+ * Router contract is deployed on the target EVM network yet.
+ */
+export async function executeEvmDirectTransferPayment(params: {
+  chainKey: SupportedEvmChainKey;
+  payerAddress: Address;
+  tokenAddress: Address;
+  merchantAddress: Address;
+  rawAmount: string;
+}): Promise<{ txHash: Hex; mode: "DIRECT_ERC20_TRANSFER" }> {
+  const provider = getInjectedEvmProvider();
+  if (!provider) {
+    throw new Error("No EVM browser wallet available.");
+  }
+
+  await ensureEvmChain(provider, params.chainKey);
+  const viemChain = VIEM_CHAINS[params.chainKey];
+
+  const walletClient = createWalletClient({
+    account: params.payerAddress,
+    chain: viemChain,
+    transport: custom(provider),
+  });
+
+  const txHash = await walletClient.writeContract({
+    account: params.payerAddress,
+    chain: viemChain,
+    address: getAddress(params.tokenAddress),
+    abi: ERC20_PERMIT_ABI,
+    functionName: "transfer",
+    args: [getAddress(params.merchantAddress), BigInt(params.rawAmount)],
+  });
+
+  return { txHash, mode: "DIRECT_ERC20_TRANSFER" };
 }
 
 export async function executeSolanaAtomicPayment(params: {

@@ -174,12 +174,15 @@ export class EvmChainIndexer {
         ? nextBlock
         : await this.rpc.getBlock({ blockNumber: toBlock });
 
-    // 1. Scan Rail A: ZeroholdRouter SessionPaid events
-    const routerLogs = await this.rpc.getRouterLogs({
-      address: this.routerAddress,
-      fromBlock: nextBlockNumber,
-      toBlock,
-    });
+    // 1. Scan Rail A: ZeroholdRouter SessionPaid events (skip when router is 0x0000...0000)
+    const routerLogs =
+      this.routerAddress.toLowerCase() === "0x0000000000000000000000000000000000000000"
+        ? []
+        : await this.rpc.getRouterLogs({
+            address: this.routerAddress,
+            fromBlock: nextBlockNumber,
+            toBlock,
+          });
 
     for (const log of routerLogs) {
       if (!log.transactionHash || log.blockNumber === null || !log.blockHash) continue;

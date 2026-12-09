@@ -195,16 +195,25 @@ export function createApiApp(
 
   // LOW-02: Bound request payload size to 64 KB & restrict credentialed CORS to allowed web origins
   app.use("*", bodyLimit({ maxSize: 64 * 1024 }));
-  const allowedOrigins = new Set(
-    [
-      process.env.NEXT_PUBLIC_SITE_URL,
-      process.env.NEXT_PUBLIC_DASHBOARD_URL,
-      process.env.NEXT_PUBLIC_CHECKOUT_URL,
-      ...(isProd ? [] : ["http://localhost:3000", "http://localhost:3001", "http://127.0.0.1:3000", "http://127.0.0.1:3001"]),
-    ]
-      .filter((x): x is string => Boolean(x))
-      .map((u) => u.replace(/\/$/, "")),
-  );
+  const rawAllowedOrigins = [
+    process.env.NEXT_PUBLIC_SITE_URL,
+    process.env.NEXT_PUBLIC_DASHBOARD_URL,
+    process.env.NEXT_PUBLIC_CHECKOUT_URL,
+    ...(isProd ? [] : ["http://localhost:3000", "http://localhost:3001", "http://127.0.0.1:3000", "http://127.0.0.1:3001"]),
+  ].filter((x): x is string => Boolean(x));
+  const allowedOrigins = new Set<string>();
+  for (const originUrl of rawAllowedOrigins) {
+    const clean = originUrl.replace(/\/$/, "");
+    allowedOrigins.add(clean);
+    try {
+      const parsed = new URL(clean);
+      if (!parsed.hostname.startsWith("www.") && parsed.hostname.includes(".")) {
+        allowedOrigins.add(`${parsed.protocol}//www.${parsed.hostname}`);
+      }
+    } catch {
+      // Ignore malformed origin strings
+    }
+  }
   app.use(
     "*",
     cors({

@@ -89,15 +89,48 @@ async function startStandaloneWorker() {
     "[zerohold/worker-indexer] Started multi-chain Reorg scanner (Base, Arbitrum, Polygon, BSC, Solana) & SSRF-guarded Webhook worker.",
   );
 
+  const evmIndexers: Record<"base" | "arbitrum" | "polygon" | "bsc", EvmChainIndexer> = {
+    base: baseIndexer,
+    arbitrum: arbIndexer,
+    polygon: polygonIndexer,
+    bsc: bscIndexer,
+  };
+  const previouslyActiveChains = new Set<string>();
+
   const loop = async () => {
     try {
       await webhookEngine.processDueWebhooks();
       if (process.env.ENABLE_LIVE_MAINNET_POLLING === "true") {
-        await baseIndexer.tick();
-        await arbIndexer.tick();
-        await polygonIndexer.tick();
-        await bscIndexer.tick();
-        await solanaIndexer.tick();
+        const activeRes = await db.query<{ chain: string }>(
+          `SELECT DISTINCT locked_chain::text AS chain
+           FROM checkout_sessions
+           WHERE status IN ('OPEN', 'DETECTED', 'CONFIRMING')
+             AND locked_chain IS NOT NULL
+             AND expires_at > NOW() - INTERVAL '2 hours'`,
+        );
+        const activeChains = new Set(activeRes.rows.map((r) => r.chain));
+
+        for (const chainKey of ["base", "arbitrum", "polygon", "bsc"] as const) {
+          if (!activeChains.has(chainKey)) {
+            previouslyActiveChains.delete(chainKey);
+            continue;
+          }
+          if (!previouslyActiveChains.has(chainKey)) {
+            // Fast-forward stale idle cursor so newly opened sessions scan from current tip without historical RPC burst
+            await db.query(
+              `DELETE FROM chain_cursors
+               WHERE chain = $1::chain_id
+                 AND updated_at < NOW() - INTERVAL '2 minutes'`,
+              [chainKey],
+            );
+            previouslyActiveChains.add(chainKey);
+          }
+          await evmIndexers[chainKey].tick();
+        }
+
+        if (activeChains.has("solana")) {
+          await solanaIndexer.tick();
+        }
       }
     } catch (err) {
       console.error("[zerohold/worker-indexer] Tick error:", err);

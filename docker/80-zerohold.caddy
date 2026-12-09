@@ -1,0 +1,49 @@
+# Caddy multi-vhost configuration for Zerohold Non-Custodial Payment Routing Infrastructure
+# Deploy location: /opt/caddy/sites-enabled/80-zerohold.caddy
+# Reload zero-downtime: docker exec caddy-caddy-1 caddy reload --config /etc/caddy/Caddyfile
+
+zeroholdpay.com {
+	encode zstd gzip
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options SAMEORIGIN
+		Referrer-Policy strict-origin-when-cross-origin
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+	@immutable path /_next/static/*
+	header @immutable Cache-Control "public, max-age=31536000, immutable"
+
+	reverse_proxy zerohold-web:3000
+}
+
+www.zeroholdpay.com {
+	redir https://zeroholdpay.com{uri} permanent
+}
+
+checkout.zeroholdpay.com {
+	encode zstd gzip
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+	@immutable path /_next/static/*
+	header @immutable Cache-Control "public, max-age=31536000, immutable"
+
+	reverse_proxy zerohold-checkout:3001
+}
+
+api.zeroholdpay.com {
+	encode zstd gzip
+	request_body {
+		max_size 64KB
+	}
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+
+	reverse_proxy zerohold-api:4000
+}

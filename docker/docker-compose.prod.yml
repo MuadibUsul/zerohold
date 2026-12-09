@@ -9,7 +9,19 @@ x-frontend-build-args: &frontend-build-args
 services:
   postgres:
     image: postgres:16-alpine
+    container_name: zerohold-postgres
     restart: unless-stopped
+    mem_limit: 256m
+    command:
+      [
+        "postgres",
+        "-c",
+        "shared_buffers=32MB",
+        "-c",
+        "work_mem=4MB",
+        "-c",
+        "max_connections=40",
+      ]
     environment:
       POSTGRES_USER: zerohold
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
@@ -17,6 +29,8 @@ services:
     # LOW-01: Internal Docker network only — never expose Postgres 5432 on public host interface
     volumes:
       - zerohold_pgdata:/var/lib/postgresql/data
+    networks:
+      - zerohold_internal
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U zerohold -d zerohold"]
       interval: 5s
@@ -25,29 +39,41 @@ services:
 
   redis:
     image: redis:7-alpine
+    container_name: zerohold-redis
     restart: unless-stopped
+    mem_limit: 96m
     # LOW-01: Enforce Redis authentication & keep port 6379 unexposed on host interface
     command:
       [
         "redis-server",
         "--appendonly",
         "yes",
+        "--maxmemory",
+        "64mb",
+        "--maxmemory-policy",
+        "noeviction",
         "--requirepass",
         "${REDIS_PASSWORD:?REDIS_PASSWORD is required}",
       ]
     volumes:
       - zerohold_redisdata:/data
+    networks:
+      - zerohold_internal
 
   api-gateway:
+    image: zerohold-monorepo:prod
+    container_name: zerohold-api
     build:
       context: ..
       dockerfile: docker/Dockerfile
       args:
         <<: *frontend-build-args
     restart: unless-stopped
+    mem_limit: 384m
     command: ["pnpm", "--filter", "@zerohold/api-gateway", "start"]
     environment:
       NODE_ENV: "production"
+      NODE_OPTIONS: "--max-old-space-size=256"
       ENABLE_DEMO_SANDBOX: "false"
       FEE_ROUTING_MODE: ${FEE_ROUTING_MODE:-SAAS_DIRECT}
       GEO_BLOCKED_COUNTRIES: ${GEO_BLOCKED_COUNTRIES:-KP,IR,CU,SY,RU,BY,CN}
@@ -62,10 +88,10 @@ services:
       ENCRYPTION_KEY_HEX: ${ENCRYPTION_KEY_HEX:?ENCRYPTION_KEY_HEX is required}
       PLATFORM_EVM_FEE_WALLET: ${PLATFORM_EVM_FEE_WALLET:-0x0000000000000000000000000000000000000000}
       PLATFORM_SOLANA_FEE_WALLET: ${PLATFORM_SOLANA_FEE_WALLET:-}
-      BASE_ROUTER_ADDRESS: ${BASE_ROUTER_ADDRESS:?BASE_ROUTER_ADDRESS is required}
-      ARBITRUM_ROUTER_ADDRESS: ${ARBITRUM_ROUTER_ADDRESS:?ARBITRUM_ROUTER_ADDRESS is required}
-      POLYGON_ROUTER_ADDRESS: ${POLYGON_ROUTER_ADDRESS:-0x8A791620dd6260079BF849Dc5567aDC3F2FdC318}
-      BSC_ROUTER_ADDRESS: ${BSC_ROUTER_ADDRESS:-0x8A791620dd6260079BF849Dc5567aDC3F2FdC318}
+      BASE_ROUTER_ADDRESS: ${BASE_ROUTER_ADDRESS:-0x0000000000000000000000000000000000000000}
+      ARBITRUM_ROUTER_ADDRESS: ${ARBITRUM_ROUTER_ADDRESS:-0x0000000000000000000000000000000000000000}
+      POLYGON_ROUTER_ADDRESS: ${POLYGON_ROUTER_ADDRESS:-0x0000000000000000000000000000000000000000}
+      BSC_ROUTER_ADDRESS: ${BSC_ROUTER_ADDRESS:-0x0000000000000000000000000000000000000000}
       BASE_RPC_PRIMARY: ${BASE_RPC_PRIMARY:-https://mainnet.base.org}
       BASE_RPC_FALLBACK: ${BASE_RPC_FALLBACK:-https://base.llamarpc.com}
       ARBITRUM_RPC_PRIMARY: ${ARBITRUM_RPC_PRIMARY:-https://arb1.arbitrum.io/rpc}
@@ -73,7 +99,10 @@ services:
       BSC_RPC_PRIMARY: ${BSC_RPC_PRIMARY:-https://bsc-rpc.publicnode.com}
       SOLANA_RPC_PRIMARY: ${SOLANA_RPC_PRIMARY:-https://api.mainnet-beta.solana.com}
     ports:
-      - "127.0.0.1:4000:4000"
+      - "127.0.0.1:14000:4000"
+    networks:
+      - zerohold_internal
+      - web
     depends_on:
       postgres:
         condition: service_healthy
@@ -81,24 +110,23 @@ services:
         condition: service_started
 
   worker-indexer:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-      args:
-        <<: *frontend-build-args
+    image: zerohold-monorepo:prod
+    container_name: zerohold-worker
     restart: unless-stopped
+    mem_limit: 256m
     command: ["pnpm", "--filter", "@zerohold/worker-indexer", "start"]
     environment:
       NODE_ENV: "production"
+      NODE_OPTIONS: "--max-old-space-size=192"
       FEE_ROUTING_MODE: ${FEE_ROUTING_MODE:-SAAS_DIRECT}
       DATABASE_URL: postgresql://zerohold:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/zerohold
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379
       ENCRYPTION_KEY_HEX: ${ENCRYPTION_KEY_HEX:?ENCRYPTION_KEY_HEX is required}
       ENABLE_LIVE_MAINNET_POLLING: "true"
-      BASE_ROUTER_ADDRESS: ${BASE_ROUTER_ADDRESS:?BASE_ROUTER_ADDRESS is required}
-      ARBITRUM_ROUTER_ADDRESS: ${ARBITRUM_ROUTER_ADDRESS:?ARBITRUM_ROUTER_ADDRESS is required}
-      POLYGON_ROUTER_ADDRESS: ${POLYGON_ROUTER_ADDRESS:-0x8A791620dd6260079BF849Dc5567aDC3F2FdC318}
-      BSC_ROUTER_ADDRESS: ${BSC_ROUTER_ADDRESS:-0x8A791620dd6260079BF849Dc5567aDC3F2FdC318}
+      BASE_ROUTER_ADDRESS: ${BASE_ROUTER_ADDRESS:-0x0000000000000000000000000000000000000000}
+      ARBITRUM_ROUTER_ADDRESS: ${ARBITRUM_ROUTER_ADDRESS:-0x0000000000000000000000000000000000000000}
+      POLYGON_ROUTER_ADDRESS: ${POLYGON_ROUTER_ADDRESS:-0x0000000000000000000000000000000000000000}
+      BSC_ROUTER_ADDRESS: ${BSC_ROUTER_ADDRESS:-0x0000000000000000000000000000000000000000}
       PLATFORM_SOLANA_FEE_WALLET: ${PLATFORM_SOLANA_FEE_WALLET:-}
       BASE_RPC_PRIMARY: ${BASE_RPC_PRIMARY:-https://mainnet.base.org}
       BASE_RPC_FALLBACK: ${BASE_RPC_FALLBACK:-https://base.llamarpc.com}
@@ -109,22 +137,26 @@ services:
       BSC_RPC_PRIMARY: ${BSC_RPC_PRIMARY:-https://bsc-rpc.publicnode.com}
       BSC_RPC_FALLBACK: ${BSC_RPC_FALLBACK:-https://binance.llamarpc.com}
       SOLANA_RPC_PRIMARY: ${SOLANA_RPC_PRIMARY:-https://api.mainnet-beta.solana.com}
+    networks:
+      - zerohold_internal
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_started
+      api-gateway:
+        condition: service_started
 
   web-dashboard:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-      args:
-        <<: *frontend-build-args
+    image: zerohold-monorepo:prod
+    container_name: zerohold-web
     restart: unless-stopped
+    mem_limit: 384m
     command: ["pnpm", "--filter", "@zerohold/web-dashboard", "start"]
     environment:
       NODE_ENV: "production"
+      NODE_OPTIONS: "--max-old-space-size=256"
+      NEXT_TELEMETRY_DISABLED: "1"
       GEO_BLOCKED_COUNTRIES: ${GEO_BLOCKED_COUNTRIES:-KP,IR,CU,SY,RU,BY,CN}
       GEO_BLOCKED_REGIONS: ${GEO_BLOCKED_REGIONS:-US-NY,UA-43,UA-14,UA-09,RU-CR,CRIMEA,DNR,LNR}
       NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-https://zeroholdpay.com}
@@ -132,29 +164,41 @@ services:
       NEXT_PUBLIC_CHECKOUT_URL: ${NEXT_PUBLIC_CHECKOUT_URL:-https://checkout.zeroholdpay.com}
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-https://api.zeroholdpay.com}
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:13000:3000"
+    networks:
+      - zerohold_internal
+      - web
     depends_on:
       - api-gateway
 
   checkout-hosted:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-      args:
-        <<: *frontend-build-args
+    image: zerohold-monorepo:prod
+    container_name: zerohold-checkout
     restart: unless-stopped
+    mem_limit: 384m
     command: ["pnpm", "--filter", "@zerohold/checkout-hosted", "start"]
     environment:
       NODE_ENV: "production"
+      NODE_OPTIONS: "--max-old-space-size=256"
+      NEXT_TELEMETRY_DISABLED: "1"
       GEO_BLOCKED_COUNTRIES: ${GEO_BLOCKED_COUNTRIES:-KP,IR,CU,SY,RU,BY,CN}
       GEO_BLOCKED_REGIONS: ${GEO_BLOCKED_REGIONS:-US-NY,UA-43,UA-14,UA-09,RU-CR,CRIMEA,DNR,LNR}
       NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-https://zeroholdpay.com}
       NEXT_PUBLIC_DASHBOARD_URL: ${NEXT_PUBLIC_DASHBOARD_URL:-https://zeroholdpay.com}
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-https://api.zeroholdpay.com}
     ports:
-      - "127.0.0.1:3001:3001"
+      - "127.0.0.1:13001:3001"
+    networks:
+      - zerohold_internal
+      - web
     depends_on:
       - api-gateway
+
+networks:
+  zerohold_internal:
+    driver: bridge
+  web:
+    external: true
 
 volumes:
   zerohold_pgdata:
