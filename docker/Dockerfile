@@ -28,7 +28,7 @@ ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV NODE_OPTIONS="--max-old-space-size=1024"
 COPY . .
-RUN pnpm turbo run build --concurrency=1
+RUN pnpm turbo run build && rm -rf apps/*/.next/cache .turbo
 
 FROM base AS runner
 ENV NODE_ENV=production
