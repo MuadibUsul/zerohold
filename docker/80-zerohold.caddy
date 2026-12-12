@@ -8,6 +8,7 @@ zeroholdpay.com {
 		X-Content-Type-Options nosniff
 		X-Frame-Options SAMEORIGIN
 		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 	}
 	@immutable path /_next/static/*
@@ -25,7 +26,9 @@ checkout.zeroholdpay.com {
 	header {
 		X-Content-Type-Options nosniff
 		X-Frame-Options DENY
-		Referrer-Policy strict-origin-when-cross-origin
+		Referrer-Policy no-referrer
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		X-Robots-Tag "noindex, nofollow, noarchive"
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 	}
 	@immutable path /_next/static/*

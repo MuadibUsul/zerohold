@@ -12,6 +12,14 @@ export const FAQ: { q: string; a: string }[] = [
     a: "No. Every transaction executes directly on-chain from the payer's wallet to the merchant's bound public wallet. Immutable router contracts hold zero token or native balance at the end of every block, contain zero admin or upgradeable proxy privileges, and Zerohold never stores private keys or seed phrases.",
   },
   {
+    q: "Can I accept USDC and USDT payments without writing any code?",
+    a: "Yes. After binding your public EVM or Solana receiving address in the Merchant Console (30 seconds), use the Instant No-Code Payment Link generator to create a shareable https://checkout.zeroholdpay.com/c/zh_cs_live_... URL for any invoice or product. Buyers can pay via browser wallets or direct Binance/OKX withdrawals.",
+  },
+  {
+    q: "How fast can developers integrate the REST API and webhooks?",
+    a: "In under 3 minutes. Send one authenticated POST /v1/checkout/sessions request with your zh_mk_live_ key to create a hosted checkout URL, redirect the customer, and verify the Zerohold-Signature (t=<unix>,v1=<hmac_sha256>) webhook header on checkout.session.completed using @zerohold/sdk or standard HMAC-SHA256.",
+  },
+  {
     q: "How does Zerohold pricing work (SAAS_DIRECT vs. PROTOCOL_SPLIT)?",
     a: "By default, Zerohold operates in SAAS_DIRECT mode with 0.00% (0 bps) on-chain routing fees: 100% of payer funds transfer directly to the merchant with zero protocol treasury address in the transaction, monetized off-chain via flat SaaS plans and API metering. Merchants may optionally opt into PROTOCOL_SPLIT mode (e.g. 0.40%), which is immutably hard-capped at 1.00% (100 bps) in contract bytecode.",
   },

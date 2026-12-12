@@ -8,11 +8,11 @@ import { ZeroholdRibbonLogo } from "@/components/ZeroholdRibbonLogo";
 import { API_URL, apiFetch } from "@/lib/api";
 
 const NAV_ITEMS = [
-  { href: "/dashboard", index: "01", label: "Overview", badge: null },
+  { href: "/dashboard", index: "01", label: "Overview & Quick Link", badge: null },
   { href: "/dashboard/payments", index: "02", label: "Payments & CSV", badge: null },
   { href: "/dashboard/wallets", index: "03", label: "Wallets & 2FA", badge: "2FA" },
-  { href: "/dashboard/credits", index: "04", label: "Fee Mode & Credits", badge: "0 bps" },
-  { href: "/dashboard/developers", index: "05", label: "Developers", badge: null },
+  { href: "/dashboard/developers", index: "04", label: "API Keys & Webhooks", badge: null },
+  { href: "/dashboard/credits", index: "05", label: "Fee Mode", badge: "0 bps" },
   { href: "/dashboard/x402", index: "06", label: "Mandates & x402", badge: "402" },
 ];
 
@@ -27,22 +27,23 @@ interface MerchantSummary {
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [merchants, setMerchants] = useState<MerchantSummary[]>([]);
-  const [activeMerchantId, setActiveMerchantId] = useState<string>("merch_sandbox_01");
+  const [activeMerchantId, setActiveMerchantId] = useState<string>("");
 
-  // API Key Console Sign-In Modal (HttpOnly Session Cookie — Zero localStorage Secret Keys)
-  const [showSignInModal, setShowSignInModal] = useState(false);
+  // Unified Welcome Auth Modal ("register" | "login")
+  const [authModalMode, setAuthModalMode] = useState<"register" | "login" | null>(null);
   const [signInSecretKey, setSignInSecretKey] = useState("");
   const [signInSubmitting, setSignInSubmitting] = useState(false);
   const [signInError, setSignInError] = useState<string | null>(null);
 
-  // Instant Cryptographic Self-Serve Onboarding Modal (with Mandatory ToS & Prohibited Use Attestation)
-  const [showRegisterModal, setShowRegisterModal] = useState(false);
+  // Instant Cryptographic Self-Serve Onboarding (with Mandatory ToS & Prohibited Use Attestation)
   const [regName, setRegName] = useState("");
   const [regEmail, setRegEmail] = useState("");
-  const [regWallet, setRegWallet] = useState("0x90F79bf6EB2c4f870365E785982E1f101E93b906");
+  const [regWallet, setRegWallet] = useState("");
+  const [regSolanaWallet, setRegSolanaWallet] = useState("");
   const [regTosAccepted, setRegTosAccepted] = useState(false);
   const [regSubmitting, setRegSubmitting] = useState(false);
   const [regError, setRegError] = useState<string | null>(null);
+  const [copiedKeyField, setCopiedKeyField] = useState<string | null>(null);
   const [newCredentials, setNewCredentials] = useState<{
     merchantId: string;
     name: string;
@@ -51,14 +52,17 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     webhook_secret: string;
   } | null>(null);
 
-  // Quick Create Session Modal
+  // Quick Create Payment Link / Session Modal
   const [showCreateSession, setShowCreateSession] = useState(false);
-  const [csAmount, setCsAmount] = useState("149.00");
-  const [csDesc, setCsDesc] = useState("AI SaaS Pro Subscription");
-  const [csRef, setCsRef] = useState(`ord_${Date.now().toString().slice(-5)}`);
+  const [csAmount, setCsAmount] = useState("49.00");
+  const [csDesc, setCsDesc] = useState("Invoice #101");
+  const [csRef, setCsRef] = useState(`inv_${Date.now().toString().slice(-5)}`);
+  const [csSubmitting, setCsSubmitting] = useState(false);
+  const [csError, setCsError] = useState<string | null>(null);
   const [createdCheckoutUrl, setCreatedCheckoutUrl] = useState<string | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
 
-  async function loadMerchants() {
+  async function loadMerchants(preferOnboarding: boolean) {
     try {
       const me = await apiFetch<{ merchant: { id: string } }>("/v1/merchants/me");
       setActiveMerchantId(me.merchant.id);
@@ -69,17 +73,25 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         const data = await res.json();
         setMerchants(data.merchants ?? []);
       }
+      if (preferOnboarding && typeof window !== "undefined") {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("onboarding");
+        window.history.replaceState({}, "", url.toString());
+      }
     } catch {
-      setShowSignInModal(true);
+      setAuthModalMode("register");
     }
   }
 
   useEffect(() => {
     window.localStorage.removeItem("zerohold_secret_key");
-    loadMerchants();
+    const params = new URLSearchParams(window.location.search);
+    const preferOnboarding = params.get("onboarding") === "1";
+    loadMerchants(preferOnboarding);
   }, []);
 
   async function switchMerchant(id: string) {
+    if (!id) return;
     if (id === "merch_sandbox_01") {
       const res = await fetch(`${API_URL}/v1/merchants/session/demo`, {
         method: "POST",
@@ -92,7 +104,25 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       }
     }
     if (id !== activeMerchantId) {
-      setShowSignInModal(true);
+      setAuthModalMode("login");
+    }
+  }
+
+  async function handleAutoFillEvmWallet() {
+    setRegError(null);
+    const eth = (window as unknown as { ethereum?: { request: (args: { method: string }) => Promise<string[]> } })
+      .ethereum;
+    if (!eth) {
+      setRegError("No browser wallet detected. Paste any public 0x... EVM receiving address manually.");
+      return;
+    }
+    try {
+      const accounts = await eth.request({ method: "eth_requestAccounts" });
+      if (accounts?.[0]) {
+        setRegWallet(accounts[0]);
+      }
+    } catch (err: unknown) {
+      setRegError(err instanceof Error ? err.message : "Wallet connection cancelled.");
     }
   }
 
@@ -110,7 +140,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       const data = await res.json();
       if (!res.ok) throw new Error(data.error?.message ?? "Invalid API key");
       setSignInSecretKey("");
-      setShowSignInModal(false);
+      setAuthModalMode(null);
       window.location.reload();
     } catch (err: unknown) {
       setSignInError(err instanceof Error ? err.message : String(err));
@@ -124,13 +154,21 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       method: "POST",
       credentials: "include",
     }).catch(() => {});
-    setShowSignInModal(true);
+    setActiveMerchantId("");
+    setMerchants([]);
+    setAuthModalMode("login");
   }
 
   async function handleSelfServeOnboarding(e: React.FormEvent) {
     e.preventDefault();
     if (!regTosAccepted) {
-      setRegError("You must accept the Terms of Service and Prohibited Use Policy attestation to provision API credentials.");
+      setRegError(
+        "You must accept the Terms of Service and Prohibited Use Policy attestation to provision API credentials.",
+      );
+      return;
+    }
+    if (!regWallet.trim() && !regSolanaWallet.trim()) {
+      setRegError("Please provide at least one public EVM (0x...) or Solana receiving address.");
       return;
     }
     setRegSubmitting(true);
@@ -141,9 +179,10 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         credentials: "include",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          name: regName,
-          email: regEmail,
-          evmWalletAddress: regWallet,
+          name: regName.trim(),
+          email: regEmail.trim(),
+          evmWalletAddress: regWallet.trim() || undefined,
+          solanaWalletAddress: regSolanaWallet.trim() || undefined,
           tosAccepted: true,
           prohibitedUseAttested: true,
           tosVersion: "2026-04-v2",
@@ -157,7 +196,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         ...data.credentials,
       });
       setActiveMerchantId(data.merchant.id);
-      await loadMerchants();
+      await loadMerchants(true);
     } catch (err: unknown) {
       setRegError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -165,30 +204,55 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     }
   }
 
+  async function copyCredential(field: string, value: string) {
+    await navigator.clipboard.writeText(value);
+    setCopiedKeyField(field);
+    setTimeout(() => setCopiedKeyField(null), 1800);
+  }
+
   async function handleQuickCreateSession(e: React.FormEvent) {
     e.preventDefault();
-    const dashboardOrigin =
-      typeof window !== "undefined"
-        ? window.location.origin
-        : (process.env.NEXT_PUBLIC_DASHBOARD_URL ?? process.env.NEXT_PUBLIC_SITE_URL ?? "https://zeroholdpay.com").replace(/\/$/, "");
-    const res = await apiFetch<{ url: string }>("/v1/checkout/sessions", {
-      method: "POST",
-      body: JSON.stringify({
-        amount_usd: csAmount,
-        description: csDesc,
-        client_reference_id: csRef,
-        success_url: `${dashboardOrigin}/dashboard/payments`,
-        cancel_url: `${dashboardOrigin}/dashboard`,
-      }),
-    });
-    setCreatedCheckoutUrl(res.url);
+    setCsSubmitting(true);
+    setCsError(null);
+    try {
+      const dashboardOrigin =
+        typeof window !== "undefined"
+          ? window.location.origin
+          : (
+              process.env.NEXT_PUBLIC_DASHBOARD_URL ??
+              process.env.NEXT_PUBLIC_SITE_URL ??
+              "https://zeroholdpay.com"
+            ).replace(/\/$/, "");
+      const res = await apiFetch<{ url: string }>("/v1/checkout/sessions", {
+        method: "POST",
+        body: JSON.stringify({
+          amount_usd: csAmount.trim(),
+          description: csDesc.trim(),
+          client_reference_id: csRef.trim() || undefined,
+          success_url: `${dashboardOrigin}/dashboard/payments`,
+          cancel_url: `${dashboardOrigin}/dashboard`,
+        }),
+      });
+      setCreatedCheckoutUrl(res.url);
+    } catch (err: unknown) {
+      setCsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCsSubmitting(false);
+    }
+  }
+
+  async function handleCopyPaymentLink() {
+    if (!createdCheckoutUrl) return;
+    await navigator.clipboard.writeText(createdCheckoutUrl);
+    setCopiedLink(true);
+    setTimeout(() => setCopiedLink(false), 1800);
   }
 
   return (
     <div className="min-h-screen zh-atmosphere-bg flex flex-col md:flex-row">
       <meta name="robots" content="noindex, nofollow" />
       {/* PRECISION MINIMALIST WORKBENCH SIDEBAR */}
-      <aside className="w-full md:w-64 shrink-0 bg-white/80 backdrop-blur-2xl border-b md:border-b-0 md:border-r border-zh-border flex flex-col justify-between">
+      <aside className="w-full md:w-64 shrink-0 bg-white/85 backdrop-blur-2xl border-b md:border-b-0 md:border-r border-zh-border flex flex-col justify-between">
         <div className="p-5">
           <div className="flex items-center justify-between mb-6">
             <Link href="/" className="flex items-center gap-2.5">
@@ -202,10 +266,10 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             </span>
           </div>
 
-          {/* Merchant Switcher + Instant Cryptographic Self-Serve Onboarding */}
+          {/* Merchant Switcher + Self-Serve Onboarding */}
           <div className="mb-6 space-y-2">
             <label className="block text-[10px] font-bold uppercase tracking-wider text-zh-muted">
-              Active Merchant Workspace
+              Active Workspace
             </label>
             <select
               value={activeMerchantId}
@@ -214,11 +278,11 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             >
               {merchants.map((m) => (
                 <option key={m.id} value={m.id}>
-                  {m.name} (${m.credit_balance_usd} Credit)
+                  {m.name}
                 </option>
               ))}
               {merchants.length === 0 && (
-                <option value="merch_sandbox_01">Acme Cloud</option>
+                <option value="">Not signed in</option>
               )}
             </select>
             <div className="grid grid-cols-2 gap-1.5">
@@ -228,17 +292,17 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                   setNewCredentials(null);
                   setRegError(null);
                   setRegTosAccepted(false);
-                  setShowRegisterModal(true);
+                  setAuthModalMode("register");
                 }}
                 className="rounded-lg border border-dashed border-zh-emerald/60 hover:border-zh-emeraldDark hover:bg-zh-emeraldSoft py-1.5 px-2 text-[11px] font-semibold text-zh-emeraldDark transition"
               >
-                + New Merchant
+                + New Workspace
               </button>
               <button
                 type="button"
                 onClick={() => {
                   setSignInError(null);
-                  setShowSignInModal(true);
+                  setAuthModalMode("login");
                 }}
                 className="rounded-lg border border-zh-border bg-white hover:border-zh-obsidian py-1.5 px-2 text-[11px] font-semibold text-zh-obsidian transition"
               >
@@ -286,44 +350,59 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
         <div className="p-5 border-t border-zh-border space-y-2 text-xs">
           <Link
-            href="/demo/saas-billing"
+            href="/docs"
             className="flex items-center justify-between rounded-full bg-zh-canvas hover:bg-slate-100 border border-zh-border px-3.5 py-2 font-medium text-zh-obsidian transition"
           >
-            <span>SaaS Billing Sandbox</span>
+            <span>Quickstart &amp; API Docs</span>
             <span className="text-zh-emeraldDark">↗</span>
           </Link>
           <div className="pt-2 border-t border-zh-border/80 flex items-center justify-between px-1">
             <MosikenBadge compact />
-            <span className="zh-mono-tag text-[9.5px] text-zh-muted">CAP 100 BPS</span>
+            <span className="zh-mono-tag text-[9.5px] text-zh-muted">SAAS_DIRECT</span>
           </div>
         </div>
       </aside>
 
       {/* MAIN WORKBENCH CONTENT */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="bg-white/75 backdrop-blur-2xl border-b border-zh-border px-6 lg:px-10 py-3.5 flex flex-wrap items-center justify-between gap-3">
+        <header className="bg-white/80 backdrop-blur-2xl border-b border-zh-border px-6 lg:px-10 py-3.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 text-xs text-zh-slate">
             <span className="h-2 w-2 rounded-full bg-zh-emerald" />
-            <span>Dual-RPC Reorg Scanner Active · HTTP 451 Geo-Fence &amp; OFAC/KYT Screener Online</span>
+            <span>Direct-to-Wallet Routing Online · 0 bps Default Fee · OFAC/KYT Active</span>
           </div>
 
           <div className="flex items-center gap-2.5">
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="rounded-full border border-zh-border bg-white/90 hover:bg-white text-zh-slate hover:text-zh-obsidian font-medium text-xs px-3.5 py-1.5 transition"
-            >
-              Switch / Lock
-            </button>
+            {activeMerchantId ? (
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="rounded-full border border-zh-border bg-white/90 hover:bg-white text-zh-slate hover:text-zh-obsidian font-medium text-xs px-3.5 py-1.5 transition"
+              >
+                Sign Out
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setAuthModalMode("login")}
+                className="rounded-full border border-zh-border bg-white/90 hover:bg-white text-zh-obsidian font-medium text-xs px-3.5 py-1.5 transition"
+              >
+                Sign In
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
+                if (!activeMerchantId) {
+                  setAuthModalMode("register");
+                  return;
+                }
                 setCreatedCheckoutUrl(null);
+                setCsError(null);
                 setShowCreateSession(true);
               }}
               className="zh-cta-pill rounded-full text-white font-medium text-xs px-5 py-2 transition"
             >
-              + Create Checkout Session
+              + Create Payment Link
             </button>
           </div>
         </header>
@@ -331,149 +410,225 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         <main className="flex-1 px-6 lg:px-10 py-8 max-w-6xl w-full">{children}</main>
       </div>
 
-      {/* HTTP-ONLY SESSION SIGN-IN MODAL */}
-      {showSignInModal && (
-        <div className="fixed inset-0 z-50 bg-zh-obsidian/55 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="max-w-md w-full rounded-2xl bg-white border border-zh-border shadow-zh-elevated p-6">
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="text-base font-bold text-zh-obsidian">
-                Sign In with Merchant API Key
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowSignInModal(false)}
-                className="text-zh-muted hover:text-zh-obsidian text-sm font-bold"
-              >
-                ✕
-              </button>
-            </div>
-            <p className="text-xs text-zh-slate leading-relaxed mb-4">
-              Your key is exchanged over TLS for an <code className="text-zh-emeraldDark">HttpOnly</code> server session cookie and is never stored in browser <code className="text-zh-slate">localStorage</code>.
-            </p>
-            <form onSubmit={handleApiKeySignIn} className="space-y-3.5 text-xs">
-              {signInError && (
-                <div className="rounded-lg bg-red-50 border border-red-200 p-3 text-red-700">
-                  {signInError}
-                </div>
-              )}
-              <div>
-                <label className="block font-semibold text-zh-obsidian mb-1">
-                  Merchant Secret Key (<code>zh_mk_live_...</code>)
-                </label>
-                <input
-                  required
-                  type="password"
-                  autoComplete="off"
-                  value={signInSecretKey}
-                  onChange={(e) => setSignInSecretKey(e.target.value)}
-                  placeholder="zh_mk_live_..."
-                  className="w-full rounded-lg border border-zh-border px-3 py-2 font-mono"
-                />
+      {/* UNIFIED 2-TAB ONBOARDING & API KEY LOGIN MODAL */}
+      {authModalMode !== null && (
+        <div className="fixed inset-0 z-50 bg-zh-obsidian/55 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="max-w-lg w-full rounded-2xl bg-white border border-zh-border shadow-zh-elevated p-6 my-8">
+            <div className="flex items-center justify-between mb-4">
+              <div className="inline-flex rounded-full bg-zh-canvas border border-zh-border p-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewCredentials(null);
+                    setRegError(null);
+                    setAuthModalMode("register");
+                  }}
+                  className={`rounded-full px-3.5 py-1.5 font-semibold transition ${
+                    authModalMode === "register"
+                      ? "bg-zh-obsidian text-white"
+                      : "text-zh-slate hover:text-zh-obsidian"
+                  }`}
+                >
+                  Create Workspace (30s)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSignInError(null);
+                    setAuthModalMode("login");
+                  }}
+                  className={`rounded-full px-3.5 py-1.5 font-semibold transition ${
+                    authModalMode === "login"
+                      ? "bg-zh-obsidian text-white"
+                      : "text-zh-slate hover:text-zh-obsidian"
+                  }`}
+                >
+                  Sign In with API Key
+                </button>
               </div>
               <button
-                type="submit"
-                disabled={signInSubmitting}
-                className="w-full rounded-xl bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-semibold py-2.5 transition"
-              >
-                {signInSubmitting ? "Verifying SHA-256 Key…" : "Establish HttpOnly Console Session →"}
-              </button>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* INSTANT CRYPTOGRAPHIC SELF-SERVE ONBOARDING MODAL */}
-      {showRegisterModal && (
-        <div className="fixed inset-0 z-50 bg-zh-obsidian/55 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="max-w-lg w-full rounded-2xl bg-white border border-zh-border shadow-zh-elevated p-6">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-lg font-bold text-zh-obsidian">
-                Instant Cryptographic Self-Serve Onboarding
-              </h3>
-              <button
                 type="button"
-                onClick={() => setShowRegisterModal(false)}
-                className="text-zh-muted hover:text-zh-obsidian text-sm font-bold"
+                onClick={() => setAuthModalMode(null)}
+                aria-label="Close modal"
+                className="text-zh-muted hover:text-zh-obsidian text-sm font-bold px-1.5"
               >
                 ✕
               </button>
             </div>
 
-            {newCredentials ? (
+            {authModalMode === "login" ? (
+              <form onSubmit={handleApiKeySignIn} className="space-y-4 text-xs">
+                <p className="text-zh-slate leading-relaxed">
+                  Paste your <code className="text-zh-emeraldDark font-mono">zh_mk_live_...</code> key. It is exchanged over TLS for an{" "}
+                  <code className="font-mono">HttpOnly</code> server session cookie and is never saved in browser{" "}
+                  <code className="font-mono">localStorage</code>.
+                </p>
+                {signInError && (
+                  <div className="rounded-lg bg-red-50 border border-red-200 p-3 text-red-700">
+                    {signInError}
+                  </div>
+                )}
+                <div>
+                  <label className="block font-semibold text-zh-obsidian mb-1">
+                    Merchant Secret Key (<code>zh_mk_live_...</code>)
+                  </label>
+                  <input
+                    required
+                    type="password"
+                    autoComplete="off"
+                    value={signInSecretKey}
+                    onChange={(e) => setSignInSecretKey(e.target.value)}
+                    placeholder="zh_mk_live_..."
+                    className="w-full rounded-lg border border-zh-border px-3 py-2.5 font-mono"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={signInSubmitting}
+                  className="w-full rounded-xl bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-semibold py-3 transition"
+                >
+                  {signInSubmitting ? "Verifying SHA-256 Key…" : "Sign In to Workspace →"}
+                </button>
+              </form>
+            ) : newCredentials ? (
               <div className="space-y-4">
                 <div className="rounded-xl bg-zh-emeraldSoft border border-emerald-200 p-4 text-xs text-emerald-950">
-                  <strong>Workspace Active (SAAS_DIRECT · 0 bps on-chain fee)!</strong> Copy your secret key now — it is stored hashed (SHA-256) and shown only once.
+                  <strong>Workspace Active (SAAS_DIRECT · 0 bps fee)!</strong> Save your Secret Key now — it is hashed with SHA-256 on the server and shown only once.
                 </div>
                 <div className="space-y-2.5 text-xs">
                   <div>
-                    <div className="font-semibold text-zh-muted mb-1">Publishable Key</div>
-                    <code className="block rounded-lg bg-zh-canvas border border-zh-border p-2.5 font-mono break-all">
-                      {newCredentials.publishable_key}
-                    </code>
-                  </div>
-                  <div>
-                    <div className="font-semibold text-zh-muted mb-1">Merchant Secret Key (Save Now)</div>
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-semibold text-zh-obsidian">Merchant Secret Key (Save Now — Used to Sign In)</span>
+                      <button
+                        type="button"
+                        onClick={() => copyCredential("sk", newCredentials.secret_key)}
+                        className="text-zh-emeraldDark font-semibold hover:underline"
+                      >
+                        {copiedKeyField === "sk" ? "✓ Copied" : "Copy"}
+                      </button>
+                    </div>
                     <code className="block rounded-lg bg-zh-obsidian text-emerald-300 p-2.5 font-mono break-all">
                       {newCredentials.secret_key}
                     </code>
                   </div>
                   <div>
-                    <div className="font-semibold text-zh-muted mb-1">HMAC Webhook Secret</div>
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-semibold text-zh-muted">Publishable Key</span>
+                      <button
+                        type="button"
+                        onClick={() => copyCredential("pk", newCredentials.publishable_key)}
+                        className="text-zh-emeraldDark font-semibold hover:underline"
+                      >
+                        {copiedKeyField === "pk" ? "✓ Copied" : "Copy"}
+                      </button>
+                    </div>
+                    <code className="block rounded-lg bg-zh-canvas border border-zh-border p-2.5 font-mono break-all">
+                      {newCredentials.publishable_key}
+                    </code>
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-semibold text-zh-muted">HMAC Webhook Secret</span>
+                      <button
+                        type="button"
+                        onClick={() => copyCredential("wh", newCredentials.webhook_secret)}
+                        className="text-zh-emeraldDark font-semibold hover:underline"
+                      >
+                        {copiedKeyField === "wh" ? "✓ Copied" : "Copy"}
+                      </button>
+                    </div>
                     <code className="block rounded-lg bg-zh-canvas border border-zh-border p-2.5 font-mono break-all">
                       {newCredentials.webhook_secret}
                     </code>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowRegisterModal(false);
-                    window.location.reload();
-                  }}
-                  className="w-full rounded-xl bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-semibold text-xs py-3 transition"
-                >
-                  Enter {newCredentials.name} Console →
-                </button>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      copyCredential(
+                        "env",
+                        `ZEROHOLD_API_KEY=${newCredentials.secret_key}\nZEROHOLD_PUBLISHABLE_KEY=${newCredentials.publishable_key}\nZEROHOLD_WEBHOOK_SECRET=${newCredentials.webhook_secret}`,
+                      )
+                    }
+                    className="rounded-xl border border-zh-border bg-zh-canvas hover:bg-slate-100 text-zh-obsidian font-semibold text-xs px-4 py-3 transition"
+                  >
+                    {copiedKeyField === "env" ? "✓ .env Copied!" : "Copy as .env Block"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthModalMode(null);
+                      window.location.reload();
+                    }}
+                    className="flex-1 rounded-xl bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-semibold text-xs py-3 transition"
+                  >
+                    Enter {newCredentials.name} Console →
+                  </button>
+                </div>
               </div>
             ) : (
-              <form onSubmit={handleSelfServeOnboarding} className="space-y-4 text-xs">
+              <form onSubmit={handleSelfServeOnboarding} className="space-y-3.5 text-xs">
                 <p className="text-zh-slate leading-relaxed">
-                  Non-custodial software routing: bind your public receiving address (screened live against OFAC &amp; KYT compliance lists) and attest to the Terms of Service to provision <code>zh_mk_live_</code> credentials.
+                  Bind your public receiving address to create Payment Links or call the REST API. Customer payments settle 100% directly into your wallet.
                 </p>
                 {regError && (
                   <div className="rounded-lg bg-red-50 border border-red-200 p-3 text-red-700">
                     {regError}
                   </div>
                 )}
-                <div>
-                  <label className="block font-semibold text-zh-obsidian mb-1">Product / SaaS Name</label>
-                  <input
-                    required
-                    value={regName}
-                    onChange={(e) => setRegName(e.target.value)}
-                    placeholder="e.g. Nexus MCP Server"
-                    className="w-full rounded-lg border border-zh-border px-3 py-2"
-                  />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-semibold text-zh-obsidian mb-1">Workspace / Business Name</label>
+                    <input
+                      required
+                      value={regName}
+                      onChange={(e) => setRegName(e.target.value)}
+                      placeholder="e.g. Acme Studio"
+                      className="w-full rounded-lg border border-zh-border px-3 py-2"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-zh-obsidian mb-1">Contact Email</label>
+                    <input
+                      required
+                      type="email"
+                      value={regEmail}
+                      onChange={(e) => setRegEmail(e.target.value)}
+                      placeholder="billing@yourdomain.com"
+                      className="w-full rounded-lg border border-zh-border px-3 py-2"
+                    />
+                  </div>
                 </div>
                 <div>
-                  <label className="block font-semibold text-zh-obsidian mb-1">Developer Email</label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="font-semibold text-zh-obsidian">
+                      Public EVM Receiving Address (Base / Arbitrum / Polygon / BNB)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleAutoFillEvmWallet}
+                      className="text-[11px] font-semibold text-zh-emeraldDark hover:underline"
+                    >
+                      Auto-fill from wallet
+                    </button>
+                  </div>
                   <input
-                    required
-                    type="email"
-                    value={regEmail}
-                    onChange={(e) => setRegEmail(e.target.value)}
-                    placeholder="founder@nexus-mcp.dev"
-                    className="w-full rounded-lg border border-zh-border px-3 py-2"
+                    value={regWallet}
+                    onChange={(e) => setRegWallet(e.target.value)}
+                    placeholder="0x... (Public EOA, Ledger, or Safe Multisig — never private key)"
+                    className="w-full rounded-lg border border-zh-border px-3 py-2 font-mono"
                   />
                 </div>
                 <div>
                   <label className="block font-semibold text-zh-obsidian mb-1">
-                    Public EVM Receiving Address (EOA / Safe Multisig — Never Private Key!)
+                    Public Solana Receiving Address <span className="font-normal text-zh-muted">(Optional — add now or later)</span>
                   </label>
                   <input
-                    required
-                    value={regWallet}
-                    onChange={(e) => setRegWallet(e.target.value)}
+                    value={regSolanaWallet}
+                    onChange={(e) => setRegSolanaWallet(e.target.value)}
+                    placeholder="Base58 Solana public key for direct SPL USDC/USDT"
                     className="w-full rounded-lg border border-zh-border px-3 py-2 font-mono"
                   />
                 </div>
@@ -506,7 +661,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                   disabled={regSubmitting || !regTosAccepted}
                   className="w-full rounded-xl bg-zh-obsidian hover:bg-zh-emeraldDark disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold py-3 transition"
                 >
-                  {regSubmitting ? "Provisioning Keys…" : "Attest & Provision zh_mk_ Credentials →"}
+                  {regSubmitting ? "Screening Wallet & Provisioning Keys…" : "Create Free Workspace & Get API Key →"}
                 </button>
               </form>
             )}
@@ -514,12 +669,12 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         </div>
       )}
 
-      {/* QUICK CREATE CHECKOUT SESSION MODAL */}
+      {/* NO-CODE PAYMENT LINK & CHECKOUT SESSION MODAL */}
       {showCreateSession && (
         <div className="fixed inset-0 z-50 bg-zh-obsidian/55 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="max-w-md w-full rounded-2xl bg-white border border-zh-border shadow-zh-elevated p-6">
             <div className="flex items-center justify-between mb-4">
-              <h3 className="text-base font-bold text-zh-obsidian">Create Hosted Checkout Session</h3>
+              <h3 className="text-base font-bold text-zh-obsidian">Create Hosted Payment Link</h3>
               <button
                 type="button"
                 onClick={() => setShowCreateSession(false)}
@@ -532,49 +687,60 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             {createdCheckoutUrl ? (
               <div className="space-y-4 text-xs">
                 <div className="rounded-xl bg-zh-emeraldSoft border border-emerald-200 p-3.5 text-emerald-950">
-                  Checkout Session ready! Share link or open Hosted Checkout directly:
+                  <strong>Payment Link ready!</strong> Share this URL with your customer — funds settle 100% directly to your bound wallet:
                 </div>
                 <code className="block rounded-lg bg-zh-canvas border border-zh-border p-3 font-mono break-all">
                   {createdCheckoutUrl}
                 </code>
                 <div className="flex gap-2">
-                  <a
-                    href={createdCheckoutUrl}
-                    className="flex-1 text-center rounded-xl bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-semibold py-2.5 transition"
-                  >
-                    Open Hosted Checkout →
-                  </a>
                   <button
                     type="button"
-                    onClick={() => setShowCreateSession(false)}
-                    className="rounded-xl border border-zh-border px-4 py-2.5 font-semibold"
+                    onClick={handleCopyPaymentLink}
+                    className="flex-1 rounded-xl bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-semibold py-2.5 transition"
                   >
-                    Close
+                    {copiedLink ? "✓ Link Copied!" : "Copy Payment Link"}
                   </button>
+                  <a
+                    href={createdCheckoutUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="rounded-xl border border-zh-border hover:border-zh-obsidian px-4 py-2.5 font-semibold text-zh-obsidian transition"
+                  >
+                    Preview ↗
+                  </a>
                 </div>
               </div>
             ) : (
               <form onSubmit={handleQuickCreateSession} className="space-y-3.5 text-xs">
+                {csError && (
+                  <div className="rounded-lg bg-red-50 border border-red-200 p-3 text-red-700">
+                    {csError}
+                  </div>
+                )}
                 <div>
                   <label className="block font-semibold text-zh-obsidian mb-1">Amount (USD)</label>
                   <input
                     required
                     value={csAmount}
                     onChange={(e) => setCsAmount(e.target.value)}
+                    placeholder="49.00"
                     className="w-full rounded-lg border border-zh-border px-3 py-2 font-mono tabular-nums font-semibold"
                   />
                 </div>
                 <div>
-                  <label className="block font-semibold text-zh-obsidian mb-1">Description</label>
+                  <label className="block font-semibold text-zh-obsidian mb-1">Product or Invoice Description</label>
                   <input
                     required
                     value={csDesc}
                     onChange={(e) => setCsDesc(e.target.value)}
+                    placeholder="Pro Plan / Invoice #101"
                     className="w-full rounded-lg border border-zh-border px-3 py-2"
                   />
                 </div>
                 <div>
-                  <label className="block font-semibold text-zh-obsidian mb-1">Client Reference ID</label>
+                  <label className="block font-semibold text-zh-obsidian mb-1">
+                    Order / Invoice Reference ID <span className="font-normal text-zh-muted">(Optional)</span>
+                  </label>
                   <input
                     value={csRef}
                     onChange={(e) => setCsRef(e.target.value)}
@@ -583,9 +749,10 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                 </div>
                 <button
                   type="submit"
-                  className="w-full rounded-xl bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-semibold py-3 transition"
+                  disabled={csSubmitting}
+                  className="w-full rounded-xl bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-semibold py-3 transition disabled:opacity-60"
                 >
-                  Generate zh_cs_ Checkout URL →
+                  {csSubmitting ? "Generating Link…" : "Generate Shareable Payment Link →"}
                 </button>
               </form>
             )}

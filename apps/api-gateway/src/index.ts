@@ -77,6 +77,15 @@ const KNOWN_INSECURE_HARDHAT_PRIVATE_KEYS = new Set([
   "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",
 ]);
 
+const KNOWN_PUBLIC_HARDHAT_ADDRESSES = new Set([
+  "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+  "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+  "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+  "0x90f79bf6eb2c4f870365e785982e1f101e93b906",
+  "0x15d34aaf54267db7d7c367839aaf71a00a2c6a65",
+  "0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc",
+]);
+
 const DEFAULT_SIGNER_PK: Hex =
   (process.env.QUOTE_SIGNER_PRIVATE_KEY as Hex | undefined) ??
   "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
@@ -193,8 +202,16 @@ export function createApiApp(
 
   const app = new Hono();
 
-  // LOW-02: Bound request payload size to 64 KB & restrict credentialed CORS to allowed web origins
+  // LOW-02: Bound request payload size to 64 KB, attach defensive API headers & restrict credentialed CORS
   app.use("*", bodyLimit({ maxSize: 64 * 1024 }));
+  app.use("*", async (c, next) => {
+    await next();
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("X-Frame-Options", "DENY");
+    if (c.req.path.startsWith("/v1/merchants") || c.req.path.startsWith("/v1/webhooks")) {
+      c.header("Cache-Control", "no-store");
+    }
+  });
   const rawAllowedOrigins = [
     process.env.NEXT_PUBLIC_SITE_URL,
     process.env.NEXT_PUBLIC_DASHBOARD_URL,
@@ -255,15 +272,32 @@ export function createApiApp(
     await next();
   });
 
-  // HIGH-04 & MED-03: Sliding-window in-memory IP rate limiter for sensitive auth & session-lock routes
+  // HIGH-04 & MED-03: Bounded, auto-sweeping sliding-window IP rate limiter (prevents Map OOM under IP-spoof floods)
+  const MAX_RATE_LIMIT_BUCKETS = 10_000;
   const ipBuckets = new Map<string, { count: number; resetAt: number }>();
+  let lastBucketSweepAt = Date.now();
   function checkRateLimit(c: Context, bucketKey: string, maxRequests: number, windowMs: number): boolean {
+    const now = Date.now();
+    if (now - lastBucketSweepAt > 60_000 || ipBuckets.size > MAX_RATE_LIMIT_BUCKETS) {
+      lastBucketSweepAt = now;
+      for (const [k, v] of ipBuckets) {
+        if (v.resetAt <= now) ipBuckets.delete(k);
+      }
+      if (ipBuckets.size > MAX_RATE_LIMIT_BUCKETS) {
+        const overflow = ipBuckets.size - MAX_RATE_LIMIT_BUCKETS;
+        let removed = 0;
+        for (const k of ipBuckets.keys()) {
+          ipBuckets.delete(k);
+          if (++removed >= overflow) break;
+        }
+      }
+    }
     const ip =
+      c.req.header("cf-connecting-ip")?.trim() ||
       c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
       c.req.header("x-real-ip")?.trim() ||
       "127.0.0.1";
     const key = `${bucketKey}:${ip}`;
-    const now = Date.now();
     const cur = ipBuckets.get(key);
     if (!cur || cur.resetAt <= now) {
       ipBuckets.set(key, { count: 1, resetAt: now + windowMs });
@@ -404,6 +438,7 @@ export function createApiApp(
   ): Promise<void> {
     const rawToken = `zhs_${crypto.randomBytes(32).toString("hex")}`;
     const tokenSha = crypto.createHash("sha256").update(rawToken, "utf8").digest("hex");
+    await runner.query(`DELETE FROM merchant_sessions WHERE expires_at <= NOW()`).catch(() => {});
     await runner.query(
       `INSERT INTO merchant_sessions (id, merchant_id, token_sha256, expires_at)
        VALUES ($1, $2, $3, NOW() + INTERVAL '24 hours')`,
@@ -552,6 +587,15 @@ export function createApiApp(
     }
     if (!isAddress(trimmed)) {
       throw new Error(`Invalid EVM public address for chain ${chain}`);
+    }
+    const lower = trimmed.toLowerCase();
+    if (lower === "0x0000000000000000000000000000000000000000") {
+      throw new Error("Zero burn address (0x0000...0000) cannot be registered as a payout wallet.");
+    }
+    if (isProd && !isDemoSandboxEnabled && KNOWN_PUBLIC_HARDHAT_ADDRESSES.has(lower)) {
+      throw new Error(
+        "SECURITY BLOCK: Known public Hardhat/Foundry test addresses cannot be used as live payout wallets in production.",
+      );
     }
     return trimmed;
   }

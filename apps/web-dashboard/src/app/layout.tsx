@@ -12,7 +12,10 @@ export const metadata: Metadata = {
   authors: [{ name: SITE.operator.legalName, url: SITE.operator.url }],
   creator: SITE.operator.legalName,
   publisher: SITE.operator.legalName,
-  alternates: { canonical: "/" },
+  alternates: {
+    canonical: "/",
+    types: { "text/plain": "/llms.txt" },
+  },
   openGraph: {
     type: "website",
     url: "/",
@@ -20,11 +23,20 @@ export const metadata: Metadata = {
     title: SITE.title,
     description: SITE.shortDescription,
     locale: SITE.locale,
+    images: [
+      {
+        url: "/opengraph-image",
+        width: 1200,
+        height: 630,
+        alt: SITE.title,
+      },
+    ],
   },
   twitter: {
     card: "summary_large_image",
     title: SITE.title,
     description: SITE.shortDescription,
+    images: ["/opengraph-image"],
   },
   robots: {
     index: true,
@@ -73,6 +85,7 @@ const jsonLd = {
       url: SITE.url,
       applicationCategory: "FinanceApplication",
       operatingSystem: "Web",
+      softwareHelp: `${SITE.url}/docs`,
       description: SITE.description,
       provider: { "@id": `${SITE.url}/#organization` },
       offers: {

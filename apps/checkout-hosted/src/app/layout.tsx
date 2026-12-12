@@ -5,7 +5,7 @@ export const metadata: Metadata = {
   title: "Zerohold Checkout — Non-Custodial Dual-Rail Web3 Payment",
   description: "Secure, non-custodial stablecoin checkout. Funds transfer directly to the merchant's wallet.",
   robots: { index: false, follow: false, nocache: true, googleBot: { index: false, follow: false } },
-  referrer: "strict-origin-when-cross-origin",
+  referrer: "no-referrer",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

@@ -247,10 +247,13 @@ export function LeadWebGLBackdrop() {
       ctx!.restore();
     }
 
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     let rafId = 0;
-    const render = (now: number) => {
+    let running = false;
+
+    const drawFrame = (now: number) => {
       const t = now * 0.001;
-      smoothScroll += (targetScroll - smoothScroll) * 0.085;
+      smoothScroll += (targetScroll - smoothScroll) * (reducedMotion ? 1 : 0.085);
       smoothMx += (targetMx - smoothMx) * 0.06;
       smoothMy += (targetMy - smoothMy) * 0.06;
 
@@ -305,29 +308,68 @@ export function LeadWebGLBackdrop() {
           opacity: lerp(abc.opacity, d.opacity, tCD),
         };
 
-        drawExtrudedSlab(finalSlab, vw, vh, scaleFactor, t, i);
+        drawExtrudedSlab(finalSlab, vw, vh, scaleFactor, reducedMotion ? 0 : t, i);
       }
 
-      for (let p = 0; p < 9; p++) {
-        const px = vw * (0.52 + 0.44 * ((Math.sin(p * 73.1) + 1) * 0.5));
-        const py = ((vh * ((p * 0.137 + t * (0.018 + (p % 3) * 0.005)) % 1)) + vh) % vh;
-        const rad = 1.6 + (p % 3) * 1.1;
-        const glow = ctx.createRadialGradient(px, py, 0, px, py, rad * 4);
-        glow.addColorStop(0, "rgba(209, 250, 229, 0.85)");
-        glow.addColorStop(1, "rgba(209, 250, 229, 0)");
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.arc(px, py, rad * 4, 0, Math.PI * 2);
-        ctx.fill();
+      if (vw >= 640 && !reducedMotion) {
+        for (let p = 0; p < 7; p++) {
+          const px = vw * (0.52 + 0.44 * ((Math.sin(p * 73.1) + 1) * 0.5));
+          const py = ((vh * ((p * 0.137 + t * (0.018 + (p % 3) * 0.005)) % 1)) + vh) % vh;
+          const rad = 1.6 + (p % 3) * 1.1;
+          const glow = ctx.createRadialGradient(px, py, 0, px, py, rad * 4);
+          glow.addColorStop(0, "rgba(209, 250, 229, 0.85)");
+          glow.addColorStop(1, "rgba(209, 250, 229, 0)");
+          ctx.fillStyle = glow;
+          ctx.beginPath();
+          ctx.arc(px, py, rad * 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
-
-      rafId = requestAnimationFrame(render);
     };
 
-    rafId = requestAnimationFrame(render);
+    const tick = (now: number) => {
+      if (document.hidden) {
+        running = false;
+        return;
+      }
+      drawFrame(now);
+      if (!reducedMotion) {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        running = false;
+      }
+    };
+
+    const startLoop = () => {
+      if (!running && !document.hidden) {
+        running = true;
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        cancelAnimationFrame(rafId);
+        running = false;
+      } else {
+        startLoop();
+      }
+    };
+
+    const onReducedScroll = () => {
+      if (reducedMotion) startLoop();
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    if (reducedMotion) {
+      window.addEventListener("scroll", onReducedScroll, { passive: true });
+    }
+    startLoop();
 
     return () => {
       cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("scroll", onReducedScroll);
       window.removeEventListener("resize", resize);
       window.removeEventListener("scroll", onScroll);
       window.removeEventListener("mousemove", onMove);

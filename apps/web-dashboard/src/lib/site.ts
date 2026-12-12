@@ -13,10 +13,14 @@ export const SITE = {
   description:
     "Zerohold is non-custodial dual-rail Web3 payment routing infrastructure. Customer payments in USDC and USDT transfer directly from payer to the merchant's own wallet on-chain — Zerohold never holds funds or private keys. Ergonomic REST API and Node SDK (zh_ native resource IDs), HMAC-SHA256 webhooks, permissionless recurring mandates, hosted checkout, and HTTP 402 micropayments for AI agents across Base, Arbitrum, Polygon, BNB Chain, and Solana.",
   keywords: [
+    "non-custodial USDC checkout",
+    "no-code crypto payment link",
+    "direct to wallet stablecoin payment gateway",
     "non-custodial payment routing infrastructure",
     "dual-rail stablecoin payments",
     "USDC payments API",
     "USDT hosted checkout",
+    "accept Binance OKX USDT payments",
     "Web3 payment routing for SaaS",
     "x402 HTTP 402 payments",
     "AI agent micropayments",

@@ -185,6 +185,25 @@ export async function runMigrations(db: DbPoolLike): Promise<string[]> {
     .filter((f) => f.endsWith(".sql"))
     .sort();
 
+  // Serialize concurrent DDL migrations across api-gateway & worker-indexer on native PostgreSQL
+  if (db instanceof NativePgPool) {
+    const client = await db.connect();
+    try {
+      await client.query("SELECT pg_advisory_lock(90421001)");
+      try {
+        for (const file of files) {
+          const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, file), "utf8");
+          await client.query(sql);
+        }
+      } finally {
+        await client.query("SELECT pg_advisory_unlock(90421001)").catch(() => {});
+      }
+    } finally {
+      client.release();
+    }
+    return files;
+  }
+
   for (const file of files) {
     const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, file), "utf8");
     if (db.exec) {

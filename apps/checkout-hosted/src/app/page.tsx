@@ -3,34 +3,27 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
-const DASHBOARD_URL = (
-  process.env.NEXT_PUBLIC_DASHBOARD_URL ??
+const SITE_URL = (
   process.env.NEXT_PUBLIC_SITE_URL ??
-  "http://localhost:3000"
+  process.env.NEXT_PUBLIC_DASHBOARD_URL ??
+  "https://zeroholdpay.com"
 ).replace(/\/$/, "");
 
 export default function CheckoutIndexPage() {
   const router = useRouter();
-  const [loading, setLoading] = useState(false);
+  const [input, setInput] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  async function createDemoSession(plan: "pro" | "scale") {
-    setLoading(true);
+  function handleOpenSession(e: React.FormEvent) {
+    e.preventDefault();
     setError(null);
-    try {
-      const res = await fetch(`${API_URL}/v1/demo/checkout-session`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ plan }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error?.message ?? "Failed to create demo session");
-      router.push(`/c/${data.id}`);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
-      setLoading(false);
+    const raw = input.trim();
+    const match = raw.match(/(zh_cs_[a-zA-Z0-9_]+)/);
+    if (!match?.[1]) {
+      setError("Enter a valid Zerohold Checkout Session ID (starts with zh_cs_live_ or zh_cs_test_) or full checkout URL.");
+      return;
     }
+    router.push(`/c/${match[1]}`);
   }
 
   return (
@@ -49,11 +42,12 @@ export default function CheckoutIndexPage() {
             Zerohold Hosted Checkout
           </span>
         </div>
+
         <h1 className="text-2xl font-semibold tracking-tight text-zh-obsidian mb-2">
-          Non-Custodial Dual-Rail Checkout
+          Open a Payment Session
         </h1>
         <p className="text-sm text-zh-slate leading-relaxed mb-6">
-          Launch an interactive <code>zh_cs_test_</code> session supporting <strong>EIP-2612 1-Click Wallet Permit</strong>, <strong>1-Leg Solana Direct SPL</strong>, and <strong>Binance / OKX 4-decimal micro-fingerprint transfers</strong>.
+          Paste a checkout session ID (<code className="font-mono text-xs">zh_cs_live_…</code>) provided by a merchant to complete your direct-to-wallet USDC or USDT payment.
         </p>
 
         {error && (
@@ -62,29 +56,29 @@ export default function CheckoutIndexPage() {
           </div>
         )}
 
-        <div className="space-y-3">
+        <form onSubmit={handleOpenSession} className="space-y-3">
+          <input
+            required
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder="zh_cs_live_..."
+            aria-label="Checkout Session ID"
+            className="w-full rounded-xl border border-zh-border px-3.5 py-2.5 font-mono text-xs text-zh-obsidian focus:outline-none focus:border-zh-emerald"
+          />
           <button
-            onClick={() => createDemoSession("pro")}
-            disabled={loading}
-            className="w-full rounded-full bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-medium text-sm py-3 px-5 transition flex items-center justify-between shadow-sm disabled:opacity-60"
+            type="submit"
+            className="w-full rounded-full bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-medium text-sm py-3 px-5 transition shadow-sm"
           >
-            <span>Launch Acme Cloud Pro Checkout</span>
-            <span className="font-mono tabular-nums font-semibold">$149.00 USDC →</span>
+            Continue to Checkout →
           </button>
-          <button
-            onClick={() => createDemoSession("scale")}
-            disabled={loading}
-            className="w-full rounded-full bg-zh-emeraldDark hover:bg-emerald-700 text-white font-medium text-sm py-3 px-5 transition flex items-center justify-between shadow-sm disabled:opacity-60"
-          >
-            <span>Launch Acme Cloud Scale Checkout</span>
-            <span className="font-mono tabular-nums font-semibold">$599.00 USDC →</span>
-          </button>
-        </div>
+        </form>
 
         <div className="mt-6 pt-5 border-t border-zh-border flex items-center justify-between text-xs text-zh-muted">
-          <span>0% Funds Custody · SAAS_DIRECT 0 bps</span>
-          <a href={`${DASHBOARD_URL}/dashboard`} className="text-zh-emeraldDark hover:underline font-medium">
-            Merchant Console →
+          <a href={`${SITE_URL}/docs`} className="hover:text-zh-obsidian">
+            Integration Docs
+          </a>
+          <a href={`${SITE_URL}/dashboard?onboarding=1`} className="text-zh-emeraldDark hover:underline font-medium">
+            Create Merchant Link →
           </a>
         </div>
       </div>
