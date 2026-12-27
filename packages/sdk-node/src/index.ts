@@ -241,6 +241,11 @@ export class Zerohold {
       ) => Promise<CheckoutSessionObject>;
       retrieve: (sessionId: string) => Promise<CheckoutSessionObject>;
       retrieveReceipt: (sessionId: string) => Promise<Record<string, unknown>>;
+      sendReceipt: (
+        sessionId: string,
+        params?: { email?: string },
+        options?: ZeroholdRequestOptions,
+      ) => Promise<{ ok: boolean; delivered: boolean; provider: string; message_id?: string | null }>;
     };
   };
 
@@ -356,6 +361,19 @@ export class Zerohold {
           return this.request<Record<string, unknown>>(
             "GET",
             `/v1/checkout/sessions/${encodeURIComponent(sessionId)}/receipt`,
+          );
+        },
+        sendReceipt: async (sessionId, params, reqOptions) => {
+          return this.request<{
+            ok: boolean;
+            delivered: boolean;
+            provider: string;
+            message_id?: string | null;
+          }>(
+            "POST",
+            `/v1/checkout/sessions/${encodeURIComponent(sessionId)}/send-receipt`,
+            params ?? {},
+            reqOptions,
           );
         },
       },

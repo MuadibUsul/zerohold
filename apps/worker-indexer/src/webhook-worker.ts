@@ -1,7 +1,12 @@
 import crypto from "node:crypto";
 import dns from "node:dns/promises";
 import net from "node:net";
-import { decryptSecret, formatMicroUsd, formatPresentmentMinor } from "@zerohold/core-ledger";
+import {
+  decryptSecret,
+  formatMicroUsd,
+  formatPresentmentMinor,
+  sendOpsAlert,
+} from "@zerohold/core-ledger";
 import type { DbClientLike, DbPoolLike } from "@zerohold/db";
 import { signZeroholdWebhook, type ZeroholdWebhookEvent } from "@zerohold/sdk";
 
@@ -338,13 +343,16 @@ export class WebhookDeliveryEngine {
     const res = await this.db.query<{
       id: string;
       merchant_id: string;
+      session_id: string | null;
+      event_type: string;
       payload_json: Record<string, unknown>;
       attempts: number;
       max_attempts: number;
       webhook_url: string | null;
       webhook_secret_encrypted: string;
     }>(
-      `SELECT we.id, we.merchant_id, we.payload_json, we.attempts, we.max_attempts,
+      `SELECT we.id, we.merchant_id, we.session_id, we.event_type,
+              we.payload_json, we.attempts, we.max_attempts,
               m.webhook_url, m.webhook_secret_encrypted
        FROM webhook_events we
        JOIN merchants m ON m.id = we.merchant_id
@@ -424,6 +432,9 @@ export class WebhookDeliveryEngine {
         ev.max_attempts,
         response.status,
         `HTTP ${response.status}`,
+        ev.merchant_id,
+        ev.session_id,
+        ev.event_type,
       );
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -434,6 +445,9 @@ export class WebhookDeliveryEngine {
         ev.max_attempts,
         null,
         msg,
+        ev.merchant_id,
+        ev.session_id,
+        ev.event_type,
       );
     }
   }
@@ -445,6 +459,9 @@ export class WebhookDeliveryEngine {
     maxAttempts: number,
     httpStatus: number | null,
     errorMessage: string,
+    merchantId?: string | null,
+    sessionId?: string | null,
+    eventType?: string,
   ) {
     if (attemptNum >= maxAttempts) {
       await this.db.query(
@@ -454,6 +471,14 @@ export class WebhookDeliveryEngine {
          WHERE id = $5`,
         [signatureHeader, attemptNum, httpStatus, errorMessage, eventId],
       );
+      sendOpsAlert({
+        severity: "WARN",
+        category: "WEBHOOK_TERMINAL_FAILURE",
+        title: `Webhook ${eventId} exhausted ${attemptNum}/${maxAttempts} delivery attempts`,
+        detail: `Event ${eventType ?? "webhook"} (${eventId}) entered terminal FAILED state: ${errorMessage}`,
+        merchantId: merchantId ?? null,
+        sessionId: sessionId ?? null,
+      }).catch(() => {});
       return { delivered: false, status: "FAILED", httpStatus, attempts: attemptNum };
     }
 

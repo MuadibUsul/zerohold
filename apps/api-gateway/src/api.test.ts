@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeTotpCode } from "@zerohold/core-ledger";
+import { computeTotpCode, resetFxOracleCache } from "@zerohold/core-ledger";
 import {
   createDbPool,
   DEMO_MERCHANT_ID,
@@ -1578,6 +1578,450 @@ describe("@zerohold/api-gateway v2 compliance, dual fee routing & security flows
       expect(sarJson.risk_events.length).toBeGreaterThanOrEqual(4);
       expect(Array.isArray(sarJson.active_denylist)).toBe(true);
     } finally {
+      await db.end();
+    }
+  }, 30_000);
+
+  it("supports v6 Commercial Production Suite: Email OTP + mandatory TOTP 2FA API Key Recovery, Self-Dogfooded SaaS Plan Upgrade & White-Label Checkout, Live FX Oracle, and Email Cryptographic Receipts", async () => {
+    const db = createDbPool({ databaseUrl: "memory://" });
+    const issuedOtpByEmail = new Map<string, string>();
+    const GROWTH_UPGRADE_TX = `0x${"99".repeat(32)}`;
+
+    try {
+      resetFxOracleCache();
+      await runMigrations(db);
+      await seedSupportedTokens(db);
+      await seedDemoMerchant(db);
+
+      const app = createApiApp(db, {
+        checkoutBaseUrl: "http://localhost:3001",
+        oracleReader: async () => false,
+        onRecoveryCodeIssued: (email, code) => {
+          issuedOtpByEmail.set(email.toLowerCase(), code);
+        },
+        fxFetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              rates: {
+                USD: 1,
+                EUR: 0.9090909, // ~1.100000 USD per EUR
+                GBP: 0.78125,   // 1.280000 USD per GBP
+                JPY: 150,
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          )) as typeof fetch,
+        onchainTransferVerifier: async ({ txHash, minRawAmount }) => {
+          const match =
+            txHash.toLowerCase() === GROWTH_UPGRADE_TX && minRawAmount === 99_000_000n;
+          return {
+            verified: match,
+            actualRawAmount: match ? 99_000_000n : 0n,
+            payerAddress: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          };
+        },
+      });
+
+      // 0. Health advertises all four v6 commercial capabilities
+      const healthRes = await app.request("/health");
+      expect(healthRes.status).toBe(200);
+      const healthBody = (await healthRes.json()) as { capabilities: string[] };
+      expect(healthBody.capabilities).toContain("LIVE_FX_ORACLE");
+      expect(healthBody.capabilities).toContain("SAAS_PLAN_BILLING");
+      expect(healthBody.capabilities).toContain("EMAIL_2FA_KEY_RECOVERY");
+      expect(healthBody.capabilities).toContain("OPS_SENTINEL_ALERTS");
+
+      // 1. Register a live merchant (STARTER plan) & activate TOTP 2FA
+      const regRes = await app.request("/v1/merchants/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "ops@whitelabel-saas.io",
+          name: "WhiteLabel SaaS Inc",
+          evmWalletAddress: "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+          tosAccepted: true,
+          prohibitedUseAttested: true,
+        }),
+      });
+      expect(regRes.status).toBe(201);
+      const regJson = (await regRes.json()) as {
+        merchant: { id: string; email: string };
+        credentials: { secret_key: string; publishable_key: string };
+      };
+      const originalSecretKey = regJson.credentials.secret_key;
+
+      const setupTotpRes = await app.request("/v1/merchants/totp/setup", {
+        method: "POST",
+        headers: { authorization: `Bearer ${originalSecretKey}` },
+      });
+      expect(setupTotpRes.status).toBe(200);
+      const { secret_base32 } = (await setupTotpRes.json()) as { secret_base32: string };
+      const nowSec = Math.floor(Date.now() / 1000);
+      const setupCode = computeTotpCode(secret_base32, nowSec - 30);
+      const recoveryTotpCode = computeTotpCode(secret_base32, nowSec);
+
+      const verifyTotpRes = await app.request("/v1/merchants/totp/verify", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${originalSecretKey}`,
+        },
+        body: JSON.stringify({ code: setupCode }),
+      });
+      expect(verifyTotpRes.status).toBe(200);
+
+      // 2. Email OTP + Mandatory TOTP 2FA Self-Serve API Key Recovery
+      // Unknown email returns generic { ok: true } without leaking user existence
+      const unknownRecRes = await app.request("/v1/merchants/recovery/request", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: "nobody@nonexistent.example" }),
+      });
+      expect(unknownRecRes.status).toBe(200);
+      const unknownRecBody = (await unknownRecRes.json()) as Record<string, unknown>;
+      expect(unknownRecBody.ok).toBe(true);
+      expect(unknownRecBody.totp_required).toBeUndefined();
+
+      // Known merchant email issues 6-digit OTP via mailer/hook without leaking OTP in HTTP JSON
+      const reqRecRes = await app.request("/v1/merchants/recovery/request", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: "ops@whitelabel-saas.io" }),
+      });
+      expect(reqRecRes.status).toBe(200);
+      const reqRecBody = (await reqRecRes.json()) as {
+        ok: boolean;
+        totp_required: boolean;
+        delivery_provider: string;
+        otp?: string;
+        code?: string;
+      };
+      expect(reqRecBody.ok).toBe(true);
+      expect(reqRecBody.totp_required).toBe(true);
+      expect(reqRecBody.otp).toBeUndefined();
+      expect(reqRecBody.code).toBeUndefined();
+
+      const issuedOtp = issuedOtpByEmail.get("ops@whitelabel-saas.io");
+      expect(issuedOtp).toMatch(/^\d{6}$/);
+
+      // Wrong OTP increments attempts & fails with 401
+      const wrongOtpValue = issuedOtp === "000000" ? "999999" : "000000";
+      const wrongOtpRes = await app.request("/v1/merchants/recovery/confirm", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "ops@whitelabel-saas.io",
+          email_otp: wrongOtpValue,
+        }),
+      });
+      expect(wrongOtpRes.status).toBe(401);
+
+      // Valid Email OTP WITHOUT TOTP MUST fail with 403 when 2FA is active!
+      const missingTotpRecRes = await app.request("/v1/merchants/recovery/confirm", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "ops@whitelabel-saas.io",
+          email_otp: issuedOtp,
+        }),
+      });
+      expect(missingTotpRecRes.status).toBe(403);
+      const missingTotpBody = (await missingTotpRecRes.json()) as { error: { code: string } };
+      expect(missingTotpBody.error.code).toBe("totp_required");
+
+      // Valid Email OTP + Valid TOTP rotates API keys & issues fresh HttpOnly session cookie!
+      const confirmRecRes = await app.request("/v1/merchants/recovery/confirm", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "ops@whitelabel-saas.io",
+          email_otp: issuedOtp,
+          totp_code: recoveryTotpCode,
+        }),
+      });
+      expect(confirmRecRes.status).toBe(200);
+      expect(confirmRecRes.headers.get("set-cookie")).toContain("zerohold_session=");
+      const confirmRecBody = (await confirmRecRes.json()) as {
+        merchant: { id: string; email: string };
+        credentials: { publishable_key: string; secret_key: string };
+      };
+      expect(confirmRecBody.merchant.id).toBe(regJson.merchant.id);
+      expect(confirmRecBody.credentials.secret_key.startsWith("zh_mk_live_")).toBe(true);
+      expect(confirmRecBody.credentials.secret_key).not.toBe(originalSecretKey);
+
+      const recoveredSecretKey = confirmRecBody.credentials.secret_key;
+
+      // Old secret key is revoked (401); newly recovered secret key works immediately (200)!
+      const oldKeyCheck = await app.request("/v1/merchants/me", {
+        headers: { authorization: `Bearer ${originalSecretKey}` },
+      });
+      expect(oldKeyCheck.status).toBe(401);
+
+      const newKeyCheck = await app.request("/v1/merchants/me", {
+        headers: { authorization: `Bearer ${recoveredSecretKey}` },
+      });
+      expect(newKeyCheck.status).toBe(200);
+      const meBeforeUpgrade = (await newKeyCheck.json()) as {
+        merchant: { plan_tier: string; whitelabel_enabled: boolean };
+      };
+      expect(meBeforeUpgrade.merchant.plan_tier).toBe("STARTER");
+      expect(meBeforeUpgrade.merchant.whitelabel_enabled).toBe(false);
+
+      // Replaying consumed recovery OTP fails (401)
+      const replayOtpRes = await app.request("/v1/merchants/recovery/confirm", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "ops@whitelabel-saas.io",
+          email_otp: issuedOtp,
+          totp_code: recoveryTotpCode,
+        }),
+      });
+      expect(replayOtpRes.status).toBe(401);
+
+      // 3. Self-Dogfooded SaaS Plan Billing & White-Label Checkout Studio
+      const plansRes = await app.request("/v1/billing/plans", {
+        headers: { authorization: `Bearer ${recoveredSecretKey}` },
+      });
+      expect(plansRes.status).toBe(200);
+      const plansBody = (await plansRes.json()) as {
+        plan_tier: string;
+        whitelabel_enabled: boolean;
+        treasury_wallet: string;
+        plans: Array<{ tier: string; price_usd: string }>;
+      };
+      expect(plansBody.plan_tier).toBe("STARTER");
+      expect(plansBody.whitelabel_enabled).toBe(false);
+      expect(plansBody.treasury_wallet.startsWith("0x")).toBe(true);
+      expect(plansBody.plans.map((p) => p.tier)).toEqual(["STARTER", "GROWTH", "ENTERPRISE"]);
+
+      // STARTER merchant attempting White-Label Checkout branding MUST be rejected with 402!
+      const starterBrandingRes = await app.request("/v1/merchants/branding", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${recoveredSecretKey}`,
+        },
+        body: JSON.stringify({
+          whitelabel_enabled: true,
+          brand_accent_color: "#059669",
+        }),
+      });
+      expect(starterBrandingRes.status).toBe(402);
+      const starterBrandingErr = (await starterBrandingRes.json()) as { error: { code: string } };
+      expect(starterBrandingErr.error.code).toBe("growth_plan_required");
+
+      // Real live merchant attempting sandbox_simulate: true on /v1/billing/upgrade MUST be rejected with 403!
+      const liveSandboxUpgradeAttempt = await app.request("/v1/billing/upgrade", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${recoveredSecretKey}`,
+        },
+        body: JSON.stringify({
+          target_plan: "GROWTH",
+          sandbox_simulate: true,
+        }),
+      });
+      expect(liveSandboxUpgradeAttempt.status).toBe(403);
+
+      // Upgrade to GROWTH via verified $99.00 USDC on-chain transaction
+      const upgradeRes = await app.request("/v1/billing/upgrade", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${recoveredSecretKey}`,
+        },
+        body: JSON.stringify({
+          target_plan: "GROWTH",
+          chain: "base",
+          tx_hash: GROWTH_UPGRADE_TX,
+        }),
+      });
+      expect(upgradeRes.status).toBe(200);
+      const upgradeBody = (await upgradeRes.json()) as {
+        ok: boolean;
+        plan_tier: string;
+        plan_expires_at: string;
+        whitelabel_enabled: boolean;
+      };
+      expect(upgradeBody.ok).toBe(true);
+      expect(upgradeBody.plan_tier).toBe("GROWTH");
+      expect(upgradeBody.whitelabel_enabled).toBe(true);
+      expect(Boolean(upgradeBody.plan_expires_at)).toBe(true);
+
+      // Replaying the exact same upgrade tx_hash MUST fail with 409!
+      const replayUpgradeRes = await app.request("/v1/billing/upgrade", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${recoveredSecretKey}`,
+        },
+        body: JSON.stringify({
+          target_plan: "GROWTH",
+          chain: "base",
+          tx_hash: GROWTH_UPGRADE_TX,
+        }),
+      });
+      expect(replayUpgradeRes.status).toBe(409);
+
+      // Invalid hex color or non-https logo URL rejected (400)
+      const badLogoRes = await app.request("/v1/merchants/branding", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${recoveredSecretKey}`,
+        },
+        body: JSON.stringify({
+          whitelabel_enabled: true,
+          brand_accent_color: "#059669",
+          brand_logo_url: "http://insecure.example/logo.png",
+        }),
+      });
+      expect(badLogoRes.status).toBe(400);
+
+      // Save custom White-Label Checkout branding (#059669 + https logo)
+      const brandingRes = await app.request("/v1/merchants/branding", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${recoveredSecretKey}`,
+        },
+        body: JSON.stringify({
+          whitelabel_enabled: true,
+          brand_accent_color: "#059669",
+          brand_logo_url: "https://whitelabel-saas.io/logo.svg",
+        }),
+      });
+      expect(brandingRes.status).toBe(200);
+      const brandingBody = (await brandingRes.json()) as {
+        whitelabel_enabled: boolean;
+        brand_accent_color: string;
+        brand_logo_url: string;
+      };
+      expect(brandingBody.whitelabel_enabled).toBe(true);
+      expect(brandingBody.brand_accent_color).toBe("#059669");
+      expect(brandingBody.brand_logo_url).toBe("https://whitelabel-saas.io/logo.svg");
+
+      // Create checkout session for upgraded GROWTH merchant & verify white-label metadata on GET /v1/checkout/sessions/:id
+      const wlSessRes = await app.request("/v1/checkout/sessions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${recoveredSecretKey}`,
+        },
+        body: JSON.stringify({
+          amount_usd: "249.00",
+          description: "White-Label Pro Annual",
+          success_url: "https://whitelabel-saas.io/paid",
+          cancel_url: "https://whitelabel-saas.io/cancel",
+        }),
+      });
+      expect(wlSessRes.status).toBe(201);
+      const wlSess = (await wlSessRes.json()) as { id: string };
+
+      const wlDetailRes = await app.request(`/v1/checkout/sessions/${wlSess.id}`);
+      expect(wlDetailRes.status).toBe(200);
+      const wlDetail = (await wlDetailRes.json()) as {
+        merchant: {
+          whitelabel_enabled: boolean;
+          brand_accent_color: string | null;
+          brand_logo_url: string | null;
+        };
+      };
+      expect(wlDetail.merchant.whitelabel_enabled).toBe(true);
+      expect(wlDetail.merchant.brand_accent_color).toBe("#059669");
+      expect(wlDetail.merchant.brand_logo_url).toBe("https://whitelabel-saas.io/logo.svg");
+
+      // 4. Live Commercial FX Oracle Refresh & Live EUR Presentment Quote
+      const fxRefreshRes = await app.request("/v1/fx/refresh", {
+        method: "POST",
+        headers: { authorization: `Bearer ${DEMO_MERCHANT_SECRET_KEY}` },
+      });
+      expect(fxRefreshRes.status).toBe(200);
+      const fxRefreshBody = (await fxRefreshRes.json()) as { fx_source: string };
+      expect(fxRefreshBody.fx_source).toBe("LIVE_FEED");
+
+      const currRes = await app.request("/v1/currencies");
+      expect(currRes.status).toBe(200);
+      const currBody = (await currRes.json()) as {
+        fx_source: string;
+        currencies: Array<{ code: string; reference_fx_micro_usd: string }>;
+      };
+      expect(currBody.fx_source).toBe("LIVE_FEED");
+      const liveEur = currBody.currencies.find((c) => c.code === "EUR");
+      expect(liveEur?.reference_fx_micro_usd).toBe("1100000");
+
+      // 5. Email Cryptographic Settlement Receipt (409 before finality -> 200 after finality)
+      const liveEurSessRes = await app.request("/v1/checkout/sessions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${DEMO_MERCHANT_SECRET_KEY}`,
+        },
+        body: JSON.stringify({
+          amount: "100.00",
+          currency: "EUR",
+          customer_email: "buyer@enterprise.eu",
+          invoice_number: "INV-V6-8801",
+          description: "Live FX Enterprise Seat",
+          success_url: "http://localhost:3000/ok",
+          cancel_url: "http://localhost:3000/cancel",
+        }),
+      });
+      expect(liveEurSessRes.status).toBe(201);
+      const liveEurSess = (await liveEurSessRes.json()) as { id: string; amount_usd: string };
+      expect(liveEurSess.amount_usd).toBe("110.00");
+
+      const sendBeforePaid = await app.request(
+        `/v1/checkout/sessions/${liveEurSess.id}/send-receipt`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "cfo@enterprise.eu" }),
+        },
+      );
+      expect(sendBeforePaid.status).toBe(409);
+
+      await app.request(`/v1/checkout/sessions/${liveEurSess.id}/quote-router`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          chain: "base",
+          token_symbol: "USDC",
+          payer_address: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        }),
+      });
+      const simFinalizeRes = await app.request("/v1/demo/simulate-onchain", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session_id: liveEurSess.id, scenario: "INSTANT_FINALIZE" }),
+      });
+      expect(simFinalizeRes.status).toBe(200);
+
+      const sendReceiptRes = await app.request(
+        `/v1/checkout/sessions/${liveEurSess.id}/send-receipt`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "cfo@enterprise.eu" }),
+        },
+      );
+      expect(sendReceiptRes.status).toBe(200);
+      const sendReceiptBody = (await sendReceiptRes.json()) as {
+        ok: boolean;
+        email: string;
+        receipt_id: string;
+        verified: boolean;
+        delivery_provider: string;
+      };
+      expect(sendReceiptBody.ok).toBe(true);
+      expect(sendReceiptBody.email).toBe("cfo@enterprise.eu");
+      expect(sendReceiptBody.receipt_id.startsWith("zh_rcpt_")).toBe(true);
+      expect(sendReceiptBody.verified).toBe(true);
+      expect(sendReceiptBody.delivery_provider).toBe("DRY_RUN_LOG");
+    } finally {
+      resetFxOracleCache();
       await db.end();
     }
   }, 30_000);

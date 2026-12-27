@@ -39,6 +39,12 @@ import {
   removeDynamicDenylistEntry,
   checkDynamicDenylist,
   evaluateAmlBehavioralRadar,
+  refreshLiveFxRates,
+  getActiveFxSnapshot,
+  getEffectiveFxMicroUsd,
+  resetFxOracleCache,
+  sendTransactionalEmail,
+  sendOpsAlert,
 } from "./index.js";
 
 describe("@zerohold/core-ledger financial, Geo-IP & compliance invariants", () => {
@@ -726,5 +732,144 @@ describe("@zerohold/core-ledger financial, Geo-IP & compliance invariants", () =
     } finally {
       await db.end();
     }
+  });
+
+  it("supports v6 live commercial FX rate oracle with spreadBps & fallback, transactional mailer (Resend + webhook + dry-run), and ops sentinel alerting", async () => {
+    resetFxOracleCache();
+    try {
+      // Before refresh -> deterministic reference fallback
+      const initialSnap = getActiveFxSnapshot();
+      expect(initialSnap.source).toBe("REFERENCE_FALLBACK");
+      expect(getEffectiveFxMicroUsd("EUR")).toBe(1_085_000n);
+      expect(getEffectiveFxMicroUsd("USD")).toBe(1_000_000n);
+
+      // Live feed refresh with 50 bps (+0.50%) commercial FX spread
+      // EUR rate 0.80 -> (1_000_000 / 0.80) * 10_050 / 10_000 = 1_256_250n; USD stays invariant at 1_000_000n
+      const liveSnap = await refreshLiveFxRates({
+        feedUrl: "https://fx.example.test/v6/latest/USD",
+        spreadBps: 50,
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              result: "success",
+              rates: {
+                USD: 1,
+                EUR: 0.8,
+                GBP: 0.78,
+                JPY: 150,
+                SGD: 1.33,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          )) as typeof fetch,
+      });
+      expect(liveSnap.source).toBe("LIVE_FEED");
+      expect(liveSnap.spreadBps).toBe(50);
+      expect(liveSnap.ratesMicroUsdPerMajor.USD).toBe(1_000_000n);
+      expect(liveSnap.ratesMicroUsdPerMajor.EUR).toBe(1_256_250n);
+      expect(getEffectiveFxMicroUsd("EUR")).toBe(1_256_250n);
+      expect(getEffectiveFxMicroUsd("JPY")).toBe(6_700n);
+
+      // Upstream error gracefully falls back to REFERENCE_FALLBACK without throwing
+      const fallbackSnap = await refreshLiveFxRates({
+        feedUrl: "https://fx.example.test/down",
+        fetchImpl: (async () => {
+          throw new Error("ECONNRESET");
+        }) as typeof fetch,
+      });
+      expect(fallbackSnap.source).toBe("REFERENCE_FALLBACK");
+      expect(getEffectiveFxMicroUsd("EUR")).toBe(1_085_000n);
+    } finally {
+      resetFxOracleCache();
+    }
+
+    // Transactional Mailer: (a) Resend API mock
+    let capturedResendUrl = "";
+    let capturedResendAuth = "";
+    let capturedResendBody: Record<string, unknown> = {};
+    const resendResult = await sendTransactionalEmail(
+      {
+        to: "founder@acme.io",
+        subject: "Zerohold API Key Recovery Code",
+        text: "Your 6-digit recovery code is 482910",
+        html: "<p>Your 6-digit recovery code is <strong>482910</strong></p>",
+        category: "API_KEY_RECOVERY_OTP",
+      },
+      {
+        resendApiKey: "re_test_mock_key_123",
+        fromEmail: "Zerohold Security <security@zeroholdpay.com>",
+        fetchImpl: (async (url, init) => {
+          capturedResendUrl = String(url);
+          capturedResendAuth = (init?.headers as Record<string, string>)?.Authorization ?? "";
+          capturedResendBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          return new Response(JSON.stringify({ id: "re_msg_99182" }), { status: 200 });
+        }) as typeof fetch,
+      },
+    );
+    expect(resendResult.delivered).toBe(true);
+    expect(resendResult.provider).toBe("RESEND_API");
+    expect(resendResult.messageId).toBe("re_msg_99182");
+    expect(capturedResendUrl).toBe("https://api.resend.com/emails");
+    expect(capturedResendAuth).toBe("Bearer re_test_mock_key_123");
+    expect(capturedResendBody.to).toEqual(["founder@acme.io"]);
+
+    // Transactional Mailer: (b) Zero-key DRY_RUN_LOG fallback (never throws)
+    const dryRunResult = await sendTransactionalEmail(
+      {
+        to: "ops@acme.io",
+        subject: "SaaS Plan Activated",
+        text: "Workspace upgraded to GROWTH.",
+        category: "PLAN_UPGRADE",
+      },
+      { resendApiKey: "", webhookUrl: "" },
+    );
+    expect(dryRunResult.delivered).toBe(false);
+    expect(dryRunResult.provider).toBe("DRY_RUN_LOG");
+    expect(dryRunResult.messageId?.startsWith("dryrun_")).toBe(true);
+
+    // Ops Sentinel Alerting: dispatches to both Telegram Bot API and incident webhook concurrently
+    const hitUrls: string[] = [];
+    const alertRes = await sendOpsAlert(
+      {
+        severity: "CRITICAL",
+        category: "AML_QUARANTINE",
+        title: "OFAC / Denylist Quarantine Triggered",
+        detail: "Session zh_cs_live_99 quarantined on Base USDC",
+        merchantId: DEMO_MERCHANT_ID,
+        sessionId: "zh_cs_live_99",
+      },
+      {
+        telegramBotToken: "123456:ABC-DEF",
+        telegramChatId: "-100987654",
+        webhookUrl: "https://hooks.example.test/ops-sentinel",
+        fetchImpl: (async (url) => {
+          hitUrls.push(String(url));
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }) as typeof fetch,
+      },
+    );
+    expect(alertRes.sent).toBe(true);
+    expect(alertRes.channels).toContain("telegram");
+    expect(alertRes.channels).toContain("webhook");
+    expect(hitUrls).toContain("https://api.telegram.org/bot123456:ABC-DEF/sendMessage");
+    expect(hitUrls).toContain("https://hooks.example.test/ops-sentinel");
+
+    // Ops Sentinel Alerting: never throws even when upstream times out or rejects
+    const failedAlert = await sendOpsAlert(
+      {
+        severity: "WARN",
+        category: "WEBHOOK_TERMINAL_FAILURE",
+        title: "Merchant webhook exhausted retries",
+        detail: "5/5 attempts failed",
+      },
+      {
+        webhookUrl: "https://hooks.example.test/unreachable",
+        fetchImpl: (async () => {
+          throw new Error("Network unreachable");
+        }) as typeof fetch,
+      },
+    );
+    expect(failedAlert.sent).toBe(false);
+    expect(failedAlert.channels).toEqual([]);
   });
 });

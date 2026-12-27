@@ -1,4 +1,4 @@
-// Prisma Schema mirroring packages/db/migrations/001..010
+// Prisma Schema mirroring packages/db/migrations/001..011
 // Note: Partial unique indexes idx_unique_direct_transfer_fingerprint and idx_unique_denylist_scope_addr are enforced via native SQL migrations.
 
 generator client {
@@ -64,6 +64,10 @@ model Merchant {
   tosVersion             String?   @map("tos_version")
   tosIpHash              String?   @map("tos_ip_hash")
   planTier                String    @default("STARTER") @map("plan_tier")
+  planExpiresAt           DateTime? @map("plan_expires_at") @db.Timestamptz(6)
+  whitelabelEnabled       Boolean   @default(false) @map("whitelabel_enabled")
+  brandAccentColor        String?   @map("brand_accent_color")
+  brandLogoUrl            String?   @map("brand_logo_url")
   defaultCurrency         String    @default("USD") @map("default_currency")
   amlMaxSingleTxMicroUsd  BigInt    @default(50000000000) @map("aml_max_single_tx_micro_usd")
   amlMaxPayer24hMicroUsd  BigInt    @default(100000000000) @map("aml_max_payer_24h_micro_usd")
@@ -80,6 +84,8 @@ model Merchant {
   intentSettlements         IntentSettlement[]
   complianceDenylistEntries ComplianceDenylist[]
   amlRiskEvents             AmlRiskEvent[]
+  platformPlanUpgrades      PlatformPlanUpgrade[]
+  recoveryChallenges        MerchantRecoveryChallenge[]
 
   @@map("merchants")
 }
@@ -145,8 +151,9 @@ model CheckoutSession {
 
   merchant          Merchant           @relation(fields: [merchantId], references: [id])
   payments          OnchainPayment[]
-  intentSettlements IntentSettlement[]
-  amlRiskEvents     AmlRiskEvent[]
+  intentSettlements    IntentSettlement[]
+  amlRiskEvents        AmlRiskEvent[]
+  platformPlanUpgrades PlatformPlanUpgrade[]
 
   @@index([merchantId, status, createdAt])
   @@map("checkout_sessions")
@@ -334,4 +341,37 @@ model AmlRiskEvent {
 
   @@index([merchantId, createdAt(sort: Desc)], map: "idx_aml_risk_events_merchant")
   @@map("aml_risk_events")
+}
+
+model PlatformPlanUpgrade {
+  id               String    @id
+  merchantId       String    @map("merchant_id")
+  targetPlan       String    @map("target_plan")
+  billingSessionId String?   @map("billing_session_id")
+  amountUsdMicro   BigInt    @map("amount_usd_micro")
+  status           String    @default("PENDING")
+  txHash           String?   @map("tx_hash")
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  activatedAt      DateTime? @map("activated_at") @db.Timestamptz(6)
+
+  merchant       Merchant         @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  billingSession CheckoutSession? @relation(fields: [billingSessionId], references: [id], onDelete: SetNull)
+
+  @@index([merchantId, createdAt(sort: Desc)], map: "idx_platform_plan_upgrades_merchant")
+  @@map("platform_plan_upgrades")
+}
+
+model MerchantRecoveryChallenge {
+  id         String    @id
+  merchantId String    @map("merchant_id")
+  codeSha256 String    @map("code_sha256")
+  attempts   Int       @default(0)
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(6)
+  consumedAt DateTime? @map("consumed_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  @@index([merchantId, createdAt(sort: Desc)], map: "idx_merchant_recovery_merchant")
+  @@map("merchant_recovery_challenges")
 }

@@ -28,6 +28,9 @@ import {
   formatTokenRaw,
   generateMerchantApiKeys,
   generateTotpSecret,
+  getActiveFxSnapshot,
+  getCurrencySpec,
+  getEffectiveFxMicroUsd,
   INSECURE_DEV_AES_KEY_HEX,
   lockDirectTransferFingerprint,
   MAX_PROTOCOL_FEE_BPS,
@@ -35,10 +38,12 @@ import {
   parseUsdToMicroUsd,
   recordAmlRiskEvent,
   recordComplianceScreening,
+  refreshLiveFxRates,
   removeDynamicDenylistEntry,
   resolveEffectiveFeeBps,
   resolveFeeRoutingMode,
   resolvePresentmentQuote,
+  sendTransactionalEmail,
   settleSessionCreditDeduction,
   signRouterOrderQuote,
   SUPPORTED_PRESENTMENT_CURRENCIES,
@@ -202,9 +207,16 @@ export function createApiApp(
     feeRoutingMode?: FeeRoutingMode;
     onchainTransferVerifier?: OnchainTransferVerifierFn;
     enableDemoSandbox?: boolean;
+    onRecoveryCodeIssued?: (email: string, code: string) => void;
+    fxFetchImpl?: typeof fetch;
+    emailFetchImpl?: typeof fetch;
   },
 ) {
   assertProductionGatewaySecrets();
+
+  if (process.env.FX_LIVE_ENABLED === "true") {
+    refreshLiveFxRates({ fetchImpl: options?.fxFetchImpl }).catch(() => {});
+  }
 
   const isProd = process.env.NODE_ENV === "production";
   const isDemoSandboxEnabled =
@@ -226,7 +238,8 @@ export function createApiApp(
     if (
       c.req.path.startsWith("/v1/merchants") ||
       c.req.path.startsWith("/v1/webhooks") ||
-      c.req.path.startsWith("/v1/compliance")
+      c.req.path.startsWith("/v1/compliance") ||
+      c.req.path.startsWith("/v1/billing")
     ) {
       c.header("Cache-Control", "no-store");
     }
@@ -406,7 +419,34 @@ export function createApiApp(
     totp_locked_until: string | null;
     tos_accepted_at: string | null;
     tos_version: string | null;
+    plan_tier: string;
+    plan_expires_at: string | null;
+    whitelabel_enabled: boolean;
+    brand_accent_color: string | null;
+    brand_logo_url: string | null;
     created_at: string;
+  }
+
+  async function lookupMerchantRowByEmail(emailLower: string): Promise<AuthenticatedMerchantRow | null> {
+    const res = await db.query<AuthenticatedMerchantRow>(
+      `SELECT id, email, name, publishable_key, api_key_prefix, webhook_url,
+              webhook_secret_encrypted, fee_bps,
+              COALESCE(fee_routing_mode, 'SAAS_DIRECT') AS fee_routing_mode,
+              credit_balance_micro_usd::text,
+              totp_secret_encrypted, totp_pending_secret_encrypted, totp_enabled,
+              totp_last_used_step::text, totp_failed_attempts, totp_locked_until::text,
+              tos_accepted_at::text, tos_version,
+              COALESCE(plan_tier, 'STARTER') AS plan_tier,
+              plan_expires_at::text,
+              COALESCE(whitelabel_enabled, FALSE) AS whitelabel_enabled,
+              brand_accent_color, brand_logo_url,
+              created_at::text
+       FROM merchants
+       WHERE lower(email) = $1
+       LIMIT 1`,
+      [emailLower],
+    );
+    return res.rows[0] ?? null;
   }
 
   /**
@@ -428,7 +468,12 @@ export function createApiApp(
                 credit_balance_micro_usd::text,
                 totp_secret_encrypted, totp_pending_secret_encrypted, totp_enabled,
                 totp_last_used_step::text, totp_failed_attempts, totp_locked_until::text,
-                tos_accepted_at::text, tos_version, created_at::text
+                tos_accepted_at::text, tos_version,
+                COALESCE(plan_tier, 'STARTER') AS plan_tier,
+                plan_expires_at::text,
+                COALESCE(whitelabel_enabled, FALSE) AS whitelabel_enabled,
+                brand_accent_color, brand_logo_url,
+                created_at::text
          FROM merchants
          WHERE api_key_sha256 = $1`,
         [sha],
@@ -446,7 +491,12 @@ export function createApiApp(
                 m.credit_balance_micro_usd::text,
                 m.totp_secret_encrypted, m.totp_pending_secret_encrypted, m.totp_enabled,
                 m.totp_last_used_step::text, m.totp_failed_attempts, m.totp_locked_until::text,
-                m.tos_accepted_at::text, m.tos_version, m.created_at::text
+                m.tos_accepted_at::text, m.tos_version,
+                COALESCE(m.plan_tier, 'STARTER') AS plan_tier,
+                m.plan_expires_at::text,
+                COALESCE(m.whitelabel_enabled, FALSE) AS whitelabel_enabled,
+                m.brand_accent_color, m.brand_logo_url,
+                m.created_at::text
          FROM merchant_sessions ms
          JOIN merchants m ON m.id = ms.merchant_id
          WHERE ms.token_sha256 = $1 AND ms.expires_at > NOW()`,
@@ -654,6 +704,10 @@ export function createApiApp(
         "X402_AGENT_SESSION_PASSES",
         "DYNAMIC_AML_DENYLIST",
         "ANTI_STRUCTURING_RADAR",
+        "LIVE_FX_ORACLE",
+        "SAAS_PLAN_BILLING",
+        "EMAIL_2FA_KEY_RECOVERY",
+        "OPS_SENTINEL_ALERTS",
       ],
       ofacOracle: CHAINALYSIS_SANCTIONS_ORACLE_ADDRESS,
       ofacOraclesByChain: CHAINALYSIS_ORACLE_BY_CHAIN,
@@ -664,15 +718,52 @@ export function createApiApp(
   });
 
   app.get("/v1/currencies", (c) => {
+    const fxSnapshot = getActiveFxSnapshot();
     return c.json({
-      currencies: Object.values(SUPPORTED_PRESENTMENT_CURRENCIES).map((spec) => ({
-        code: spec.code,
-        symbol: spec.symbol.trim(),
-        decimals: spec.decimals,
-        label: spec.label,
-        reference_fx_micro_usd: spec.defaultFxMicroUsdPerMajor.toString(),
-        reference_fx_usd: formatMicroUsd(spec.defaultFxMicroUsdPerMajor, 4),
-      })),
+      fx_source: fxSnapshot.source,
+      spread_bps: fxSnapshot.spreadBps,
+      updated_at: fxSnapshot.updatedAt,
+      currencies: Object.values(SUPPORTED_PRESENTMENT_CURRENCIES).map((spec) => {
+        const effectiveMicro =
+          fxSnapshot.ratesMicroUsdPerMajor[spec.code] ?? spec.defaultFxMicroUsdPerMajor;
+        return {
+          code: spec.code,
+          symbol: spec.symbol.trim(),
+          decimals: spec.decimals,
+          label: spec.label,
+          reference_fx_micro_usd: effectiveMicro.toString(),
+          reference_fx_usd: formatMicroUsd(effectiveMicro, 4),
+        };
+      }),
+    });
+  });
+
+  app.post("/v1/fx/refresh", async (c) => {
+    if (!checkRateLimit(c, "fx_refresh", 10, 60_000)) {
+      return c.json({ error: { message: "Too many FX refresh requests. Please wait 1 minute." } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
+    const internalToken = process.env.FX_REFRESH_TOKEN?.trim();
+    const providedInternal = c.req.header("x-zerohold-fx-token")?.trim();
+    const isInternalAuth = Boolean(
+      internalToken && providedInternal && providedInternal === internalToken,
+    );
+    if (!merchant && !isInternalAuth) {
+      return c.json({ error: { message: "Unauthorized" } }, 401);
+    }
+
+    const snapshot = await refreshLiveFxRates({ fetchImpl: options?.fxFetchImpl });
+    return c.json({
+      ok: true,
+      fx_source: snapshot.source,
+      spread_bps: snapshot.spreadBps,
+      updated_at: snapshot.updatedAt,
+      rates_micro_usd: Object.fromEntries(
+        Object.entries(snapshot.ratesMicroUsdPerMajor).map(([code, val]) => [
+          code,
+          val.toString(),
+        ]),
+      ),
     });
   });
 
@@ -1090,6 +1181,11 @@ export function createApiApp(
         totp_enabled: merchant.totp_enabled,
         tos_accepted_at: merchant.tos_accepted_at,
         tos_version: merchant.tos_version,
+        plan_tier: merchant.plan_tier || "STARTER",
+        plan_expires_at: merchant.plan_expires_at,
+        whitelabel_enabled: Boolean(merchant.whitelabel_enabled),
+        brand_accent_color: merchant.brand_accent_color ?? null,
+        brand_logo_url: merchant.brand_logo_url ?? null,
         is_demo_sandbox: isDemoSandboxEnabled && merchant.id === DEMO_MERCHANT_ID,
         created_at: merchant.created_at,
       },
@@ -1155,6 +1251,689 @@ export function createApiApp(
       publishable_key: keys.publishableKey,
       secret_key: keys.secretKey, // Shown once!
       api_key_prefix: keys.apiKeyPrefix,
+    });
+  });
+
+  app.post("/v1/merchants/recovery/request", async (c) => {
+    if (!checkRateLimit(c, "merchant_recovery_request", 5, 60_000)) {
+      return c.json(
+        {
+          error: {
+            code: "rate_limit_exceeded",
+            message: "Too many API key recovery requests. Please wait 1 minute.",
+          },
+        },
+        429,
+      );
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as { email?: string };
+    const cleanEmail = body.email?.trim().toLowerCase() ?? "";
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return c.json(
+        { error: { code: "invalid_email", message: "A valid workspace email is required." } },
+        400,
+      );
+    }
+
+    const merchant = await lookupMerchantRowByEmail(cleanEmail);
+    if (!merchant) {
+      // Prevent user enumeration when email is unknown
+      return c.json({ ok: true });
+    }
+
+    const otpCode = String(crypto.randomInt(100_000, 1_000_000));
+    const codeSha256 = crypto.createHash("sha256").update(otpCode, "utf8").digest("hex");
+    const challengeId = `zh_rec_${crypto.randomBytes(10).toString("hex")}`;
+
+    await db.query(
+      `INSERT INTO merchant_recovery_challenges (
+         id, merchant_id, code_sha256, attempts, expires_at
+       ) VALUES (
+         $1, $2, $3, 0, NOW() + INTERVAL '10 minutes'
+       )`,
+      [challengeId, merchant.id, codeSha256],
+    );
+
+    options?.onRecoveryCodeIssued?.(merchant.email, otpCode);
+
+    const mailRes = await sendTransactionalEmail(
+      {
+        to: merchant.email,
+        category: "API_KEY_RECOVERY_OTP",
+        subject: "[Zerohold Security] Your 6-Digit API Key Recovery Code",
+        text: [
+          `Zerohold Non-Custodial API Key Recovery`,
+          `Workspace: ${merchant.name} (${merchant.id})`,
+          `Verification Code: ${otpCode}`,
+          `Expires: 10 minutes`,
+          merchant.totp_enabled
+            ? `2FA Notice: Your 6-digit Authenticator TOTP code is also required to complete API key rotation.`
+            : null,
+          `If you did not initiate this request, ignore this email — your existing API key remains unchanged.`,
+        ]
+          .filter(Boolean)
+          .join("\n"),
+      },
+      { fetchImpl: options?.emailFetchImpl },
+    );
+
+    return c.json({
+      ok: true,
+      totp_required: Boolean(merchant.totp_enabled),
+      delivery_provider: mailRes.provider,
+    });
+  });
+
+  app.post("/v1/merchants/recovery/confirm", async (c) => {
+    if (!checkRateLimit(c, "merchant_recovery_confirm", 10, 60_000)) {
+      return c.json(
+        {
+          error: {
+            code: "rate_limit_exceeded",
+            message: "Too many recovery confirmation attempts. Please wait 1 minute.",
+          },
+        },
+        429,
+      );
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      email?: string;
+      email_otp?: string;
+      totp_code?: string;
+    };
+    const cleanEmail = body.email?.trim().toLowerCase() ?? "";
+    const cleanOtp = body.email_otp?.trim() ?? "";
+    if (!cleanEmail || !/^\d{6}$/.test(cleanOtp)) {
+      return c.json(
+        {
+          error: {
+            code: "invalid_recovery_payload",
+            message: "Valid email and 6-digit numeric email_otp are required.",
+          },
+        },
+        400,
+      );
+    }
+
+    const merchant = await lookupMerchantRowByEmail(cleanEmail);
+    if (!merchant) {
+      return c.json(
+        {
+          error: {
+            code: "invalid_recovery_code",
+            message: "Invalid or expired recovery verification code.",
+          },
+        },
+        401,
+      );
+    }
+
+    const chalRes = await db.query<{
+      id: string;
+      code_sha256: string;
+      attempts: number;
+    }>(
+      `SELECT id, code_sha256, attempts
+       FROM merchant_recovery_challenges
+       WHERE merchant_id = $1
+         AND consumed_at IS NULL
+         AND expires_at > NOW()
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [merchant.id],
+    );
+
+    const challenge = chalRes.rows[0];
+    if (!challenge) {
+      return c.json(
+        {
+          error: {
+            code: "invalid_or_expired_recovery_code",
+            message: "Invalid or expired recovery verification code. Request a new code.",
+          },
+        },
+        401,
+      );
+    }
+
+    if (challenge.attempts >= 5) {
+      return c.json(
+        {
+          error: {
+            code: "recovery_attempts_exceeded",
+            message: "Maximum verification attempts exceeded for this recovery code. Request a new code.",
+          },
+        },
+        429,
+      );
+    }
+
+    const providedSha = crypto.createHash("sha256").update(cleanOtp, "utf8").digest("hex");
+    const otpMatches =
+      providedSha.length === challenge.code_sha256.length &&
+      crypto.timingSafeEqual(
+        Buffer.from(providedSha, "utf8"),
+        Buffer.from(challenge.code_sha256, "utf8"),
+      );
+
+    if (!otpMatches) {
+      await db.query(
+        `UPDATE merchant_recovery_challenges SET attempts = attempts + 1 WHERE id = $1`,
+        [challenge.id],
+      );
+      return c.json(
+        {
+          error: {
+            code: "invalid_recovery_code",
+            message: "Invalid recovery verification code.",
+          },
+        },
+        401,
+      );
+    }
+
+    // CRITICAL SECURITY: Enforce mandatory TOTP 2FA verification when TOTP is enabled!
+    if (merchant.totp_enabled && merchant.totp_secret_encrypted) {
+      const totpCheck = await verifyAndConsumeMerchantTotp(
+        merchant,
+        merchant.totp_secret_encrypted,
+        body.totp_code?.trim(),
+      );
+      if (!totpCheck.ok) {
+        await db.query(
+          `UPDATE merchant_recovery_challenges SET attempts = attempts + 1 WHERE id = $1`,
+          [challenge.id],
+        );
+        return c.json(
+          { error: { code: totpCheck.code, message: totpCheck.message } },
+          totpCheck.status,
+        );
+      }
+    }
+
+    const keys = generateMerchantApiKeys("live");
+    const client = await db.connect();
+    try {
+      await client.query("BEGIN");
+      const consumed = await client.query<{ id: string }>(
+        `UPDATE merchant_recovery_challenges
+         SET consumed_at = NOW()
+         WHERE id = $1 AND consumed_at IS NULL
+         RETURNING id`,
+        [challenge.id],
+      );
+      if (!consumed.rows[0]) {
+        await client.query("ROLLBACK");
+        return c.json(
+          {
+            error: {
+              code: "recovery_challenge_already_consumed",
+              message: "Recovery code has already been used.",
+            },
+          },
+          409,
+        );
+      }
+
+      await client.query(
+        `UPDATE merchants
+         SET publishable_key = $1, api_key_prefix = $2, api_key_sha256 = $3
+         WHERE id = $4`,
+        [keys.publishableKey, keys.apiKeyPrefix, keys.apiKeySha256, merchant.id],
+      );
+
+      await client.query(`DELETE FROM merchant_sessions WHERE merchant_id = $1`, [merchant.id]);
+      await issueMerchantSessionCookie(c, merchant.id, client);
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    return c.json({
+      ok: true,
+      merchant: {
+        id: merchant.id,
+        name: merchant.name,
+        email: merchant.email,
+      },
+      credentials: {
+        publishable_key: keys.publishableKey,
+        secret_key: keys.secretKey,
+      },
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 2A-v6. Self-Dogfooded Platform SaaS Plan Billing & White-Label Checkout Branding
+  // ---------------------------------------------------------------------------
+  app.get("/v1/billing/plans", async (c) => {
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    const upgradesRes = await db.query<{
+      id: string;
+      target_plan: string;
+      billing_session_id: string | null;
+      amount_usd_micro: string;
+      status: string;
+      tx_hash: string | null;
+      created_at: string;
+      activated_at: string | null;
+    }>(
+      `SELECT id, target_plan, billing_session_id, amount_usd_micro::text,
+              status, tx_hash, created_at::text, activated_at::text
+       FROM platform_plan_upgrades
+       WHERE merchant_id = $1
+       ORDER BY created_at DESC
+       LIMIT 20`,
+      [merchant.id],
+    );
+
+    return c.json({
+      plan_tier: merchant.plan_tier || "STARTER",
+      plan_expires_at: merchant.plan_expires_at,
+      whitelabel_enabled: Boolean(merchant.whitelabel_enabled),
+      brand_accent_color: merchant.brand_accent_color ?? null,
+      brand_logo_url: merchant.brand_logo_url ?? null,
+      is_demo_sandbox: isDemoSandboxEnabled && merchant.id === DEMO_MERCHANT_ID,
+      treasury_wallet: PLATFORM_EVM_FEE_WALLET,
+      supported_chains: ["base", "arbitrum", "polygon", "bsc"],
+      settlement_token: "USDC",
+      plans: [
+        {
+          id: "STARTER",
+          tier: "STARTER",
+          name: "Starter",
+          price_usd: "0.00",
+          price_monthly_usd: "0",
+          whitelabel_included: false,
+          features: [
+            "0% SaaS Direct non-custodial routing",
+            "5 chains (Base, Arbitrum, Solana, Polygon, BNB Chain)",
+            "10 presentment currencies & OFAC/AML Radar",
+          ],
+        },
+        {
+          id: "GROWTH",
+          tier: "GROWTH",
+          name: "Growth",
+          price_usd: "99.00",
+          price_monthly_usd: "99.00",
+          whitelabel_included: true,
+          features: [
+            "White-Label Checkout (hide Zerohold attribution)",
+            "Custom brand accent color & HTTPS brand logo",
+            "Priority webhook & live FX oracle feed",
+          ],
+        },
+        {
+          id: "ENTERPRISE",
+          tier: "ENTERPRISE",
+          name: "Enterprise",
+          price_usd: "499.00",
+          price_monthly_usd: "499.00",
+          whitelabel_included: true,
+          features: [
+            "Full White-Label Checkout Studio & custom branding",
+            "Dedicated compliance SAR audit & Sentinel ops alerts",
+            "Unlimited x402 AI Agent Session Passes & ERC-7683 Intents",
+          ],
+        },
+      ],
+      upgrades: upgradesRes.rows.map((u) => ({
+        ...u,
+        amount_usd: formatMicroUsd(BigInt(u.amount_usd_micro), 2),
+      })),
+    });
+  });
+
+  app.post("/v1/billing/upgrade", async (c) => {
+    if (!checkRateLimit(c, "billing_upgrade", 15, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      target_plan?: "GROWTH" | "ENTERPRISE";
+      tx_hash?: string;
+      chain?: "base" | "arbitrum" | "polygon" | "bsc";
+      sandbox_simulate?: boolean;
+    };
+
+    if (body.target_plan !== "GROWTH" && body.target_plan !== "ENTERPRISE") {
+      return c.json(
+        {
+          error: {
+            code: "invalid_target_plan",
+            message: 'target_plan must be "GROWTH" or "ENTERPRISE".',
+          },
+        },
+        400,
+      );
+    }
+
+    const priceUsd = body.target_plan === "ENTERPRISE" ? "499.00" : "99.00";
+    const amountMicro = parseUsdToMicroUsd(priceUsd);
+
+    if (body.sandbox_simulate === true) {
+      if (!isDemoSandboxEnabled || merchant.id !== DEMO_MERCHANT_ID) {
+        return c.json(
+          {
+            error: {
+              code: "sandbox_merchant_only",
+              message:
+                "SECURITY BLOCK: sandbox_simulate is strictly restricted to the Acme Cloud demo sandbox workspace.",
+            },
+          },
+          403,
+        );
+      }
+    }
+
+    const useSandboxUpgrade =
+      isDemoSandboxEnabled &&
+      merchant.id === DEMO_MERCHANT_ID &&
+      body.sandbox_simulate === true;
+
+    let effectiveTxHash: string;
+    if (useSandboxUpgrade) {
+      effectiveTxHash = body.tx_hash?.trim()
+        ? body.tx_hash.trim().toLowerCase()
+        : `0x${crypto.randomBytes(32).toString("hex")}`;
+    } else {
+      const cleanTxHash = body.tx_hash?.trim() ?? "";
+      if (!/^0x[0-9a-fA-F]{64}$/.test(cleanTxHash)) {
+        return c.json(
+          {
+            error: {
+              code: "tx_hash_required",
+              message:
+                "A valid 32-byte on-chain USDC transaction hash (0x...) to Zerohold treasury is required.",
+            },
+          },
+          400,
+        );
+      }
+      effectiveTxHash = cleanTxHash.toLowerCase();
+
+      const chain = body.chain ?? "base";
+      if (
+        chain !== "base" &&
+        chain !== "arbitrum" &&
+        chain !== "polygon" &&
+        chain !== "bsc"
+      ) {
+        return c.json({ error: { message: `Unsupported billing EVM chain ${chain}` } }, 400);
+      }
+
+      const replayRes = await db.query<{ id: string }>(
+        `SELECT id FROM platform_plan_upgrades WHERE lower(tx_hash) = $1 LIMIT 1`,
+        [effectiveTxHash],
+      );
+      if (replayRes.rows.length > 0) {
+        return c.json(
+          {
+            error: {
+              code: "tx_hash_replayed",
+              message: "Transaction hash has already been used to activate a platform plan upgrade.",
+            },
+          },
+          409,
+        );
+      }
+
+      const tokRes = await db.query<{ token_address: string; decimals: number }>(
+        `SELECT token_address, decimals
+         FROM supported_tokens
+         WHERE chain = $1::chain_id AND symbol = 'USDC' AND enabled = TRUE`,
+        [chain],
+      );
+      const tok = tokRes.rows[0];
+      if (!tok) {
+        return c.json({ error: { message: `USDC metadata unavailable on ${chain}` } }, 400);
+      }
+
+      const minRaw = microUsdToTokenRaw(amountMicro, tok.decimals);
+      let verification: Awaited<ReturnType<OnchainTransferVerifierFn>>;
+      try {
+        verification = await verifyOnchainTransfer({
+          chain,
+          txHash: effectiveTxHash as Hex,
+          expectedTokenAddress: tok.token_address as Address,
+          expectedRecipient: PLATFORM_EVM_FEE_WALLET,
+          minRawAmount: minRaw,
+        });
+      } catch (err: unknown) {
+        return c.json(
+          {
+            error: {
+              code: "onchain_verification_failed",
+              message: `Failed to verify transaction receipt on ${chain}: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          },
+          400,
+        );
+      }
+
+      if (!verification.verified) {
+        return c.json(
+          {
+            error: {
+              code: "unverified_onchain_upgrade",
+              message:
+                "On-chain USDC transfer receipt to Zerohold treasury could not be verified or transferred amount was below plan price.",
+            },
+          },
+          400,
+        );
+      }
+
+      if (verification.payerAddress) {
+        const ofac = await screenAndRecord({
+          address: verification.payerAddress,
+          chain,
+          context: "MANUAL_CHECK",
+          merchantId: merchant.id,
+        });
+        if (!ofac.allowed) {
+          return c.json(
+            {
+              error: {
+                code: ofac.sanctioned ? "ofac_sanctioned" : "ofac_oracle_unavailable",
+                message: "Upgrade payer wallet failed sanctions compliance screening.",
+              },
+            },
+            ofac.sanctioned ? 403 : 503,
+          );
+        }
+      }
+    }
+
+    const upgradeId = `zh_upg_${crypto.randomBytes(8).toString("hex")}`;
+    const client = await db.connect();
+    let updatedPlanTier = body.target_plan;
+    let updatedExpiresAt = "";
+    try {
+      await client.query("BEGIN");
+      if (!useSandboxUpgrade) {
+        const txLockCheck = await client.query<{ id: string }>(
+          `SELECT id FROM platform_plan_upgrades WHERE lower(tx_hash) = $1 LIMIT 1`,
+          [effectiveTxHash],
+        );
+        if (txLockCheck.rows.length > 0) {
+          await client.query("ROLLBACK");
+          return c.json(
+            {
+              error: {
+                code: "tx_hash_replayed",
+                message: "Transaction hash has already been used to activate a platform plan upgrade.",
+              },
+            },
+            409,
+          );
+        }
+      }
+
+      await client.query(
+        `INSERT INTO platform_plan_upgrades (
+           id, merchant_id, target_plan, billing_session_id,
+           amount_usd_micro, status, tx_hash, activated_at
+         ) VALUES ($1, $2, $3, NULL, $4::bigint, 'ACTIVATED', $5, NOW())`,
+        [upgradeId, merchant.id, body.target_plan, amountMicro.toString(), effectiveTxHash],
+      );
+
+      const updatedRes = await client.query<{
+        plan_tier: string;
+        plan_expires_at: string;
+        whitelabel_enabled: boolean;
+      }>(
+        `UPDATE merchants
+         SET plan_tier = $1,
+             plan_expires_at = NOW() + INTERVAL '30 days',
+             whitelabel_enabled = TRUE
+         WHERE id = $2
+         RETURNING plan_tier, plan_expires_at::text, whitelabel_enabled`,
+        [body.target_plan, merchant.id],
+      );
+      updatedPlanTier = (updatedRes.rows[0]?.plan_tier as "GROWTH" | "ENTERPRISE") ?? body.target_plan;
+      updatedExpiresAt = updatedRes.rows[0]?.plan_expires_at ?? new Date(Date.now() + 30 * 86_400_000).toISOString();
+
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    const mailRes = await sendTransactionalEmail(
+      {
+        to: merchant.email,
+        category: "PLAN_UPGRADE",
+        subject: `[Zerohold Billing] ${updatedPlanTier} Plan Activated ($${priceUsd}/mo)`,
+        text: `Your Zerohold workspace "${merchant.name}" (${merchant.id}) is now on the ${updatedPlanTier} plan ($${priceUsd}/mo) through ${updatedExpiresAt}. White-Label Checkout branding has been enabled.`,
+      },
+      { fetchImpl: options?.emailFetchImpl },
+    );
+
+    return c.json({
+      ok: true,
+      upgrade_id: upgradeId,
+      plan_tier: updatedPlanTier,
+      plan_expires_at: updatedExpiresAt,
+      whitelabel_enabled: true,
+      amount_usd: priceUsd,
+      tx_hash: effectiveTxHash,
+      delivery_provider: mailRes.provider,
+      sandbox: useSandboxUpgrade || undefined,
+    });
+  });
+
+  app.post("/v1/merchants/branding", async (c) => {
+    if (!checkRateLimit(c, "merchant_branding", 20, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    if (merchant.plan_tier !== "GROWTH" && merchant.plan_tier !== "ENTERPRISE") {
+      return c.json(
+        {
+          error: {
+            code: "growth_plan_required",
+            message: "Upgrade to GROWTH or ENTERPRISE to enable White-Label Checkout branding.",
+          },
+        },
+        402,
+      );
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      whitelabel_enabled?: boolean;
+      brand_accent_color?: string | null;
+      brand_logo_url?: string | null;
+    };
+
+    const nextWhitelabel =
+      body.whitelabel_enabled !== undefined
+        ? Boolean(body.whitelabel_enabled)
+        : Boolean(merchant.whitelabel_enabled);
+
+    let nextAccentColor: string | null = merchant.brand_accent_color ?? null;
+    if (body.brand_accent_color !== undefined) {
+      if (body.brand_accent_color === null || body.brand_accent_color.trim() === "") {
+        nextAccentColor = null;
+      } else {
+        const trimmedColor = body.brand_accent_color.trim();
+        if (!/^#[0-9a-fA-F]{6}$/.test(trimmedColor)) {
+          return c.json(
+            {
+              error: {
+                code: "invalid_brand_accent_color",
+                message: "brand_accent_color must be a 6-digit hex color code (e.g. #059669).",
+              },
+            },
+            400,
+          );
+        }
+        nextAccentColor = trimmedColor;
+      }
+    }
+
+    let nextLogoUrl: string | null = merchant.brand_logo_url ?? null;
+    if (body.brand_logo_url !== undefined) {
+      if (body.brand_logo_url === null || body.brand_logo_url.trim() === "") {
+        nextLogoUrl = null;
+      } else {
+        try {
+          const safeLogo = assertSafeRedirectUrl(body.brand_logo_url.trim(), "brand_logo_url");
+          if (!safeLogo.startsWith("https://")) {
+            return c.json(
+              {
+                error: {
+                  code: "invalid_brand_logo_url",
+                  message: "brand_logo_url must be a valid https:// URL.",
+                },
+              },
+              400,
+            );
+          }
+          nextLogoUrl = safeLogo;
+        } catch (err: unknown) {
+          return c.json(
+            {
+              error: {
+                code: "invalid_brand_logo_url",
+                message: err instanceof Error ? err.message : String(err),
+              },
+            },
+            400,
+          );
+        }
+      }
+    }
+
+    await db.query(
+      `UPDATE merchants
+       SET whitelabel_enabled = $1,
+           brand_accent_color = $2,
+           brand_logo_url = $3
+       WHERE id = $4`,
+      [nextWhitelabel, nextAccentColor, nextLogoUrl, merchant.id],
+    );
+
+    return c.json({
+      ok: true,
+      plan_tier: merchant.plan_tier,
+      whitelabel_enabled: nextWhitelabel,
+      brand_accent_color: nextAccentColor,
+      brand_logo_url: nextLogoUrl,
     });
   });
 
@@ -1311,10 +2090,29 @@ export function createApiApp(
         c.req.header("x-real-ip")?.trim() ||
         "127.0.0.1";
 
+      const mailRes = await sendTransactionalEmail(
+        {
+          to: merchant.email,
+          category: "WALLET_SECURITY_ALERT",
+          subject: `[Zerohold Security] Payout Wallet Updated on ${body.chain.toUpperCase()}`,
+          text: [
+            `Zerohold Non-Custodial Wallet Security Alert`,
+            `Workspace: ${merchant.name} (${merchant.id})`,
+            `Network: ${body.chain.toUpperCase()}`,
+            `Previous Wallet: ${previousAddress ?? "(none)"}`,
+            `New Payout Wallet: ${cleanAddress}`,
+            `2FA TOTP Verified: ${totpVerified ? "YES" : "NO"}`,
+            `Actor IP: ${actorIp}`,
+            `If you did not authorize this treasury address change, rotate your API key and re-bind your payout wallet immediately.`,
+          ].join("\n"),
+        },
+        { fetchImpl: options?.emailFetchImpl },
+      );
+
       await db.query(
         `INSERT INTO wallet_security_logs (
-           id, merchant_id, chain, previous_address, new_address, totp_verified, actor_ip
-         ) VALUES ($1, $2, $3::chain_id, $4, $5, $6, $7)`,
+           id, merchant_id, chain, previous_address, new_address, totp_verified, actor_ip, email_notified_at
+         ) VALUES ($1, $2, $3::chain_id, $4, $5, $6, $7, NOW())`,
         [
           `wsl_${crypto.randomBytes(8).toString("hex")}`,
           merchant.id,
@@ -1330,6 +2128,7 @@ export function createApiApp(
         chain: body.chain,
         address: cleanAddress,
         totp_verified: totpVerified,
+        email_delivery_provider: mailRes.provider,
         security_notice: "24-hour security notification dispatched to merchant email.",
       });
     } catch (err: unknown) {
@@ -2252,10 +3051,18 @@ export function createApiApp(
         const safeCancelUrl = assertSafeRedirectUrl(body.cancel_url!, "cancel_url");
 
         const targetCurrency = body.amount !== undefined ? (body.currency ?? "USD") : (body.currency ?? "USD");
+        const currencySpec = getCurrencySpec(targetCurrency);
+        const activeFx = getActiveFxSnapshot();
+        const resolvedFxRate =
+          body.fx_rate_micro_usd !== undefined && body.fx_rate_micro_usd !== null
+            ? body.fx_rate_micro_usd
+            : activeFx.source === "LIVE_FEED"
+              ? getEffectiveFxMicroUsd(currencySpec.code)
+              : null;
         const presQuote = resolvePresentmentQuote({
           amount: rawAmountInput,
-          currency: targetCurrency,
-          customFxRateMicroUsd: body.fx_rate_micro_usd ?? null,
+          currency: currencySpec.code,
+          customFxRateMicroUsd: resolvedFxRate,
         });
         const taxMicroUsd =
           body.tax_usd !== undefined && String(body.tax_usd).trim() !== "" && Number(body.tax_usd) > 0
@@ -2813,10 +3620,16 @@ export function createApiApp(
       expires_at: string;
       paid_at: string | null;
       created_at: string;
+      whitelabel_enabled: boolean;
+      brand_accent_color: string | null;
+      brand_logo_url: string | null;
     }>(
       `SELECT cs.*, m.name AS merchant_name, m.fee_bps,
               COALESCE(m.fee_routing_mode, 'SAAS_DIRECT') AS fee_routing_mode,
-              m.credit_balance_micro_usd::text
+              m.credit_balance_micro_usd::text,
+              COALESCE(m.whitelabel_enabled, FALSE) AS whitelabel_enabled,
+              m.brand_accent_color,
+              m.brand_logo_url
        FROM checkout_sessions cs
        JOIN merchants m ON m.id = cs.merchant_id
        WHERE cs.id = $1`,
@@ -2911,6 +3724,9 @@ export function createApiApp(
         fee_routing_mode: effectiveMode,
         fee_recipient: committedFeeRecipient,
         rail_b_enabled: railBAllowed.allowed,
+        whitelabel_enabled: Boolean(s.whitelabel_enabled),
+        brand_accent_color: s.brand_accent_color ?? null,
+        brand_logo_url: s.brand_logo_url ?? null,
       },
       status: s.status,
       presentment_currency: presCurrency,
@@ -2955,11 +3771,7 @@ export function createApiApp(
     });
   });
 
-  /**
-   * v3 Tamper-Evident Cryptographic Settlement Receipt & Tax Invoice Endpoint (/v1/checkout/sessions/:id/receipt)
-   */
-  app.get("/v1/checkout/sessions/:id/receipt", async (c) => {
-    const id = c.req.param("id");
+  async function buildFinalizedSessionReceiptOrError(sessionId: string) {
     const res = await db.query<{
       id: string;
       merchant_id: string;
@@ -2997,21 +3809,26 @@ export function createApiApp(
        FROM checkout_sessions cs
        JOIN merchants m ON m.id = cs.merchant_id
        WHERE cs.id = $1`,
-      [id],
+      [sessionId],
     );
 
     const s = res.rows[0];
-    if (!s) return c.json({ error: { message: "Checkout session not found" } }, 404);
+    if (!s) {
+      return {
+        ok: false as const,
+        status: 404 as const,
+        error: { message: "Checkout session not found" },
+      };
+    }
     if (s.status !== "PAID") {
-      return c.json(
-        {
-          error: {
-            code: "receipt_not_finalized",
-            message: `Cryptographic settlement receipt is issued only after on-chain finality (current status: ${s.status}).`,
-          },
+      return {
+        ok: false as const,
+        status: 409 as const,
+        error: {
+          code: "receipt_not_finalized",
+          message: `Cryptographic settlement receipt is issued only after on-chain finality (current status: ${s.status}).`,
         },
-        409,
-      );
+      };
     }
 
     const txRes = await db.query<{ tx_hash: string; payer_address: string }>(
@@ -3020,7 +3837,7 @@ export function createApiApp(
        WHERE session_id = $1 AND orphaned = FALSE
        ORDER BY block_number DESC
        LIMIT 1`,
-      [id],
+      [sessionId],
     );
     const tokRes = await db.query<{ decimals: number }>(
       `SELECT decimals FROM supported_tokens WHERE chain = $1::chain_id AND symbol = $2`,
@@ -3041,7 +3858,9 @@ export function createApiApp(
       : `$${formatMicroUsd(amountMicro, 2)} USD`;
 
     const signingSecret = decryptSecret(s.webhook_secret_encrypted);
-    const settledRaw = BigInt(s.paid_raw_amount !== "0" ? s.paid_raw_amount : (s.expected_raw_amount ?? "0"));
+    const settledRaw = BigInt(
+      s.paid_raw_amount !== "0" ? s.paid_raw_amount : (s.expected_raw_amount ?? "0"),
+    );
     const settledTokenStr =
       settledRaw > 0n
         ? `${formatTokenRaw(settledRaw, decimals, 2, 4)} ${s.locked_token ?? "USDC"}`
@@ -3077,9 +3896,91 @@ export function createApiApp(
       signingSecret,
     );
 
-    return c.json({
+    return {
+      ok: true as const,
+      customerEmail: s.customer_email,
       receipt,
       verified: verifyCryptographicSettlementReceipt(receipt, signingSecret),
+    };
+  }
+
+  /**
+   * v3 Tamper-Evident Cryptographic Settlement Receipt & Tax Invoice Endpoint (/v1/checkout/sessions/:id/receipt)
+   */
+  app.get("/v1/checkout/sessions/:id/receipt", async (c) => {
+    const id = c.req.param("id");
+    const built = await buildFinalizedSessionReceiptOrError(id);
+    if (!built.ok) {
+      return c.json({ error: built.error }, built.status);
+    }
+    return c.json({
+      receipt: built.receipt,
+      verified: built.verified,
+    });
+  });
+
+  app.post("/v1/checkout/sessions/:id/send-receipt", async (c) => {
+    if (!checkRateLimit(c, "send_session_receipt", 10, 60_000)) {
+      return c.json(
+        { error: { message: "Too many receipt email requests. Please wait 1 minute." } },
+        429,
+      );
+    }
+    const id = c.req.param("id");
+    const body = (await c.req.json().catch(() => ({}))) as { email?: string };
+
+    const built = await buildFinalizedSessionReceiptOrError(id);
+    if (!built.ok) {
+      return c.json({ error: built.error }, built.status);
+    }
+
+    const targetEmail = (body.email ?? built.customerEmail ?? "").trim().toLowerCase();
+    if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      return c.json(
+        {
+          error: {
+            code: "valid_email_required",
+            message: "A valid recipient email address is required to dispatch the cryptographic receipt.",
+          },
+        },
+        400,
+      );
+    }
+
+    const { receipt } = built;
+    const mailRes = await sendTransactionalEmail(
+      {
+        to: targetEmail,
+        category: "SETTLEMENT_RECEIPT",
+        subject: `Receipt ${receipt.id} — ${receipt.presentment.formatted_amount} paid to ${receipt.merchant.name}`,
+        text: [
+          `Zerohold Cryptographic Non-Custodial Settlement Receipt`,
+          `Receipt ID: ${receipt.id}`,
+          receipt.invoice_number ? `Invoice: ${receipt.invoice_number}` : null,
+          `Session ID: ${receipt.session_id}`,
+          `Merchant: ${receipt.merchant.name} (${receipt.merchant.recipient_wallet})`,
+          `Amount: ${receipt.presentment.formatted_amount} ($${receipt.settlement.gross_usd} USD)`,
+          `Network / Token: ${receipt.settlement.chain.toUpperCase()} · ${receipt.settlement.settled_token_amount}`,
+          `Transaction Hash: ${receipt.settlement.tx_hash}`,
+          `Finalized At: ${receipt.settlement.paid_at}`,
+          `HMAC-SHA256 Attestation: ${receipt.cryptographic_proof.attestation_signature}`,
+        ]
+          .filter(Boolean)
+          .join("\n"),
+      },
+      { fetchImpl: options?.emailFetchImpl },
+    );
+
+    return c.json({
+      ok: true,
+      receipt_id: receipt.id,
+      session_id: receipt.session_id,
+      email: targetEmail,
+      delivered: mailRes.delivered,
+      delivery_provider: mailRes.provider,
+      message_id: mailRes.messageId,
+      verified: built.verified,
+      receipt,
     });
   });
 
@@ -3097,6 +3998,7 @@ export function createApiApp(
       amount?: string | number;
       amount_usd?: string | number;
       currency?: string;
+      fx_rate_micro_usd?: string | number;
       success_url?: string;
       cancel_url?: string;
     };
@@ -3118,9 +4020,18 @@ export function createApiApp(
       try {
         const safeSuccessUrl = assertSafeRedirectUrl(body.success_url!, "success_url");
         const safeCancelUrl = assertSafeRedirectUrl(body.cancel_url!, "cancel_url");
+        const linkCurrencySpec = getCurrencySpec(body.currency ?? "USD");
+        const activeFx = getActiveFxSnapshot();
+        const resolvedLinkFx =
+          body.fx_rate_micro_usd !== undefined && body.fx_rate_micro_usd !== null
+            ? body.fx_rate_micro_usd
+            : activeFx.source === "LIVE_FEED"
+              ? getEffectiveFxMicroUsd(linkCurrencySpec.code)
+              : null;
         const quote = resolvePresentmentQuote({
           amount: rawAmt,
-          currency: body.currency ?? "USD",
+          currency: linkCurrencySpec.code,
+          customFxRateMicroUsd: resolvedLinkFx,
         });
 
         const isTestMerchant =

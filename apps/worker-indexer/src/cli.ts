@@ -1,6 +1,6 @@
 import { arbitrum, base, bsc, polygon } from "viem/chains";
 import type { Address } from "viem";
-import { resolveFeeRoutingMode } from "@zerohold/core-ledger";
+import { resolveFeeRoutingMode, sendOpsAlert } from "@zerohold/core-ledger";
 import { createDbPool, runMigrations, seedSupportedTokens } from "@zerohold/db";
 import { EvmChainIndexer } from "./evm-indexer.js";
 import { SolanaReferenceIndexer } from "./solana-indexer.js";
@@ -134,6 +134,13 @@ async function startStandaloneWorker() {
       }
     } catch (err) {
       console.error("[zerohold/worker-indexer] Tick error:", err);
+      const errDetail = err instanceof Error ? err.message : String(err);
+      sendOpsAlert({
+        severity: "CRITICAL",
+        category: "INDEXER_RPC_FAILURE",
+        title: "Zerohold worker-indexer loop tick error",
+        detail: errDetail,
+      }).catch(() => {});
     }
   };
 

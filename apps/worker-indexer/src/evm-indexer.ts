@@ -12,6 +12,7 @@ import {
   evaluateAmlBehavioralRadar,
   recordAmlRiskEvent,
   recordComplianceScreening,
+  sendOpsAlert,
   settleSessionCreditDeduction,
   type ComplianceAuditDecision,
   type ComplianceScreener,
@@ -625,6 +626,12 @@ export class EvmChainIndexer {
       );
 
       const settledIds: string[] = [];
+      const opsAlertsToFire: Array<{
+        status: "COMPLIANCE_QUARANTINED" | "COMPLIANCE_HOLD";
+        merchantId: string;
+        sessionId: string;
+        reason: string;
+      }> = [];
 
       for (const row of updated.rows) {
         if (row.status === "PAID") {
@@ -664,6 +671,12 @@ export class EvmChainIndexer {
               eventType: "checkout.session.compliance_quarantined",
             });
           }
+          opsAlertsToFire.push({
+            status: "COMPLIANCE_QUARANTINED",
+            merchantId: row.merchant_id,
+            sessionId: row.id,
+            reason,
+          });
         } else if (row.status === "COMPLIANCE_HOLD") {
           const reason =
             sessionHoldReasons.get(row.id) ??
@@ -678,6 +691,12 @@ export class EvmChainIndexer {
               eventType: "checkout.session.compliance_hold",
             });
           }
+          opsAlertsToFire.push({
+            status: "COMPLIANCE_HOLD",
+            merchantId: row.merchant_id,
+            sessionId: row.id,
+            reason,
+          });
         } else if (row.status === "UNDERPAID") {
           await enqueueSessionWebhookEvent(client, {
             sessionId: row.id,
@@ -704,6 +723,21 @@ export class EvmChainIndexer {
       );
 
       await client.query("COMMIT");
+
+      for (const alert of opsAlertsToFire) {
+        const isQuarantined = alert.status === "COMPLIANCE_QUARANTINED";
+        sendOpsAlert({
+          severity: isQuarantined ? "CRITICAL" : "WARN",
+          category: isQuarantined ? "AML_QUARANTINE" : "AML_HOLD",
+          title: isQuarantined
+            ? `EVM session quarantined on ${this.chainKey} (${alert.sessionId})`
+            : `EVM session placed in compliance hold on ${this.chainKey} (${alert.sessionId})`,
+          detail: alert.reason,
+          merchantId: alert.merchantId,
+          sessionId: alert.sessionId,
+        }).catch(() => {});
+      }
+
       return settledIds;
     } catch (err) {
       await client.query("ROLLBACK");

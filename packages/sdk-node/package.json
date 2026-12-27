@@ -1,6 +1,8 @@
 {
   "name": "@zerohold/sdk",
-  "version": "2.0.0",
+  "version": "3.0.0",
+  "description": "Official Zerohold Node.js & Edge SDK for Global Non-Custodial Stablecoin Clearing, 10-Currency FX, 1:1 EURC, ERC-7683 Cross-Chain Intents, 5-Layer Radar AML & Sub-2ms x402 Agentic Micropayments.",
+  "license": "MIT",
   "type": "module",
   "main": "./src/index.ts",
   "types": "./src/index.ts",
@@ -8,9 +10,60 @@
     ".": "./src/index.ts",
     "./compat": "./src/compat.ts"
   },
+  "files": [
+    "dist",
+    "templates",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MuadibUsul/zerohold.git",
+    "directory": "packages/sdk-node"
+  },
+  "homepage": "https://zeroholdpay.com/docs",
+  "bugs": {
+    "url": "https://github.com/MuadibUsul/zerohold/issues"
+  },
+  "keywords": [
+    "zerohold",
+    "non-custodial",
+    "stablecoin",
+    "usdc",
+    "eurc",
+    "usdt",
+    "payments",
+    "x402",
+    "erc-7683",
+    "aml",
+    "base",
+    "solana",
+    "arbitrum",
+    "web3"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js",
+        "default": "./dist/index.js"
+      },
+      "./compat": {
+        "types": "./dist/compat.d.ts",
+        "import": "./dist/compat.js",
+        "default": "./dist/compat.js"
+      }
+    }
+  },
   "scripts": {
-    "build": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
+    "prepack": "tsc -p tsconfig.build.json",
     "test": "vitest run"
   },
   "devDependencies": {

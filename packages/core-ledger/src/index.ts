@@ -8,3 +8,6 @@ export * from "./multi-currency.js";
 export * from "./cryptographic-receipt.js";
 export * from "./intent-solver.js";
 export * from "./aml-radar.js";
+export * from "./fx-oracle.js";
+export * from "./transactional-mailer.js";
+export * from "./ops-alerting.js";

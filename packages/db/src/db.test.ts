@@ -236,6 +236,69 @@ describe("@zerohold/db PostgreSQL schema & partial unique index invariants", () 
       expect(amlEvtRow.rows[0]?.rule_triggered).toBe("DYNAMIC_DENYLIST");
       expect(amlEvtRow.rows[0]?.severity).toBe("CRITICAL");
       expect(amlEvtRow.rows[0]?.resolved).toBe(false);
+
+      // v6 Commercial Production migration 011: merchant white-label & plan columns, platform_plan_upgrades, and merchant_recovery_challenges
+      const v6MerchantCols = await db.query<{
+        plan_expires_at: string | null;
+        whitelabel_enabled: boolean;
+        brand_accent_color: string | null;
+        brand_logo_url: string | null;
+      }>(
+        `SELECT plan_expires_at::text, whitelabel_enabled, brand_accent_color, brand_logo_url
+         FROM merchants WHERE id = $1`,
+        [DEMO_MERCHANT_ID],
+      );
+      expect(v6MerchantCols.rows[0]?.plan_expires_at).toBeNull();
+      expect(v6MerchantCols.rows[0]?.whitelabel_enabled).toBe(false);
+      expect(v6MerchantCols.rows[0]?.brand_accent_color).toBeNull();
+      expect(v6MerchantCols.rows[0]?.brand_logo_url).toBeNull();
+
+      await db.query(
+        `INSERT INTO platform_plan_upgrades (
+           id, merchant_id, target_plan, billing_session_id, amount_usd_micro, status, tx_hash, activated_at
+         ) VALUES (
+           'zh_upg_test_01', $1, 'GROWTH', 'zh_cs_live_uint256_test', 99000000, 'ACTIVATED', '0x' || repeat('cd', 32), NOW()
+         )`,
+        [DEMO_MERCHANT_ID],
+      );
+      const upgradeRow = await db.query<{
+        target_plan: string;
+        amount_usd_micro: string;
+        status: string;
+      }>(
+        `SELECT target_plan, amount_usd_micro::text, status FROM platform_plan_upgrades WHERE id = 'zh_upg_test_01'`,
+      );
+      expect(upgradeRow.rows[0]?.target_plan).toBe("GROWTH");
+      expect(upgradeRow.rows[0]?.amount_usd_micro).toBe("99000000");
+      expect(upgradeRow.rows[0]?.status).toBe("ACTIVATED");
+
+      // Invalid target_plan check constraint MUST reject unknown plan tiers
+      let invalidPlanCode: string | undefined;
+      try {
+        await db.query(
+          `INSERT INTO platform_plan_upgrades (
+             id, merchant_id, target_plan, amount_usd_micro
+           ) VALUES ('zh_upg_bad_plan', $1, 'INVALID_TIER', 99000000)`,
+          [DEMO_MERCHANT_ID],
+        );
+      } catch (err: unknown) {
+        invalidPlanCode = (err as { code?: string }).code;
+      }
+      expect(invalidPlanCode).toBe("23514");
+
+      await db.query(
+        `INSERT INTO merchant_recovery_challenges (
+           id, merchant_id, code_sha256, expires_at
+         ) VALUES (
+           'zh_rec_test_01', $1, repeat('ef', 32), NOW() + INTERVAL '10 minutes'
+         )`,
+        [DEMO_MERCHANT_ID],
+      );
+      const recRow = await db.query<{ attempts: number; consumed_at: string | null }>(
+        `SELECT attempts, consumed_at::text FROM merchant_recovery_challenges WHERE id = 'zh_rec_test_01'`,
+      );
+      expect(recRow.rows[0]?.attempts).toBe(0);
+      expect(recRow.rows[0]?.consumed_at).toBeNull();
     } finally {
       await db.end();
     }

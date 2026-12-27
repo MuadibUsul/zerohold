@@ -4,6 +4,7 @@ import {
   evaluateAmlBehavioralRadar,
   recordAmlRiskEvent,
   recordComplianceScreening,
+  sendOpsAlert,
   type ComplianceScreener,
   type ScreenAddressOptions,
 } from "@zerohold/core-ledger";
@@ -216,7 +217,26 @@ export class SolanaReferenceIndexer {
         }
 
         await client.query("COMMIT");
-        if (nextStatus === "PAID") settled.push(row.id);
+        if (nextStatus === "PAID") {
+          settled.push(row.id);
+        } else if (
+          nextStatus === "COMPLIANCE_QUARANTINED" ||
+          nextStatus === "COMPLIANCE_HOLD"
+        ) {
+          const isQuarantined = nextStatus === "COMPLIANCE_QUARANTINED";
+          sendOpsAlert({
+            severity: isQuarantined ? "CRITICAL" : "WARN",
+            category: isQuarantined ? "AML_QUARANTINE" : "AML_HOLD",
+            title: isQuarantined
+              ? `Solana session quarantined (${row.id})`
+              : `Solana session placed in compliance hold (${row.id})`,
+            detail:
+              quarantineReason ??
+              `Solana session ${row.id} transitioned to ${nextStatus}`,
+            merchantId: row.merchant_id,
+            sessionId: row.id,
+          }).catch(() => {});
+        }
       } catch (err) {
         await client.query("ROLLBACK");
         throw err;

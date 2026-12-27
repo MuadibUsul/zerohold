@@ -130,6 +130,7 @@ describe("@zerohold/sdk zh_ native client, compat adapter, HMAC webhooks & HTTP 
     await amlClient.compliance.updatePolicy({ max_single_tx_usd: "500.00" });
     await amlClient.compliance.listRiskEvents();
     await amlClient.compliance.reviewHeldSession("zh_cs_live_1", { action: "APPROVE_RELEASE" });
+    await amlClient.checkout.sessions.sendReceipt("zh_cs_live_1", { email: "cfo@acme.example" });
     expect(amlCalls).toEqual([
       { method: "GET", path: "/v1/compliance/denylist" },
       { method: "POST", path: "/v1/compliance/denylist" },
@@ -138,6 +139,7 @@ describe("@zerohold/sdk zh_ native client, compat adapter, HMAC webhooks & HTTP 
       { method: "POST", path: "/v1/compliance/policy" },
       { method: "GET", path: "/v1/compliance/risk-events" },
       { method: "POST", path: "/v1/compliance/sessions/zh_cs_live_1/review" },
+      { method: "POST", path: "/v1/checkout/sessions/zh_cs_live_1/send-receipt" },
     ]);
   });
 

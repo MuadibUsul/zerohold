@@ -1,4 +1,5 @@
 import { serve } from "@hono/node-server";
+import { refreshLiveFxRates } from "@zerohold/core-ledger";
 import {
   createDbPool,
   runMigrations,
@@ -36,6 +37,12 @@ async function main() {
   setInterval(() => {
     webhookEngine.processDueWebhooks().catch(() => {});
   }, 10_000);
+
+  if (process.env.FX_LIVE_ENABLED === "true") {
+    setInterval(() => {
+      refreshLiveFxRates().catch(() => {});
+    }, 15 * 60_000);
+  }
 
   serve({ fetch: app.fetch, port }, (info) => {
     console.log(`[zerohold/api-gateway] Listening on http://localhost:${info.port}`);

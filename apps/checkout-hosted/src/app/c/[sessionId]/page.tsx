@@ -47,6 +47,9 @@ interface SessionDetail {
     fee_routing_mode?: "SAAS_DIRECT" | "PROTOCOL_SPLIT";
     fee_recipient?: string | null;
     rail_b_enabled: boolean;
+    whitelabel_enabled?: boolean;
+    brand_accent_color?: string | null;
+    brand_logo_url?: string | null;
   };
   status:
     | "OPEN"
@@ -209,7 +212,14 @@ export default function HostedCheckoutSessionPage() {
     };
   } | null>(null);
   const [loadingReceipt, setLoadingReceipt] = useState(false);
+  const [receiptEmailInput, setReceiptEmailInput] = useState("");
+  const [sendingReceiptEmail, setSendingReceiptEmail] = useState(false);
+  const [receiptEmailStatus, setReceiptEmailStatus] = useState<{
+    type: "ok" | "err";
+    text: string;
+  } | null>(null);
   const didInitPreferredTokenRef = useRef(false);
+  const didInitReceiptEmailRef = useRef(false);
 
   const fetchSession = useCallback(async () => {
     if (!sessionId) return;
@@ -217,6 +227,10 @@ export default function HostedCheckoutSessionPage() {
     if (!res.ok) return;
     const data = (await res.json()) as SessionDetail;
     setSession(data);
+    if (!didInitReceiptEmailRef.current && data.customer_email) {
+      didInitReceiptEmailRef.current = true;
+      setReceiptEmailInput(data.customer_email);
+    }
     if (!didInitPreferredTokenRef.current) {
       didInitPreferredTokenRef.current = true;
       const hasSelectedChain = data.available_tokens.some((t) => t.chain === selectedChain);
@@ -360,6 +374,35 @@ export default function HostedCheckoutSessionPage() {
     a.click();
     a.remove();
     window.URL.revokeObjectURL(url);
+  }
+
+  async function handleSendEmailReceipt(e: React.FormEvent) {
+    e.preventDefault();
+    if (!session || !receiptEmailInput.trim()) return;
+    setSendingReceiptEmail(true);
+    setReceiptEmailStatus(null);
+    try {
+      const res = await fetch(`${API_URL}/v1/checkout/sessions/${session.id}/send-receipt`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: receiptEmailInput.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error?.message ?? "Failed to send cryptographic receipt");
+      }
+      setReceiptEmailStatus({
+        type: "ok",
+        text: `Signed cryptographic receipt emailed to ${receiptEmailInput.trim()}.`,
+      });
+    } catch (err: unknown) {
+      setReceiptEmailStatus({
+        type: "err",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSendingReceiptEmail(false);
+    }
   }
 
   async function runChainSimulation(
@@ -614,6 +657,13 @@ export default function HostedCheckoutSessionPage() {
     routerQuote && routerQuote.token_symbol === selectedToken
       ? routerQuote.display_amount
       : session.amount_usd;
+  const isWhitelabel = Boolean(session.merchant.whitelabel_enabled);
+  const safeMerchantAccent =
+    isWhitelabel &&
+    session.merchant.brand_accent_color &&
+    /^#[0-9a-fA-F]{6}$/.test(session.merchant.brand_accent_color)
+      ? session.merchant.brand_accent_color
+      : null;
 
   return (
     <div className="min-h-screen grid grid-cols-1 md:grid-cols-12">
@@ -629,8 +679,21 @@ export default function HostedCheckoutSessionPage() {
               <span className="text-zh-muted group-hover:-translate-x-0.5 transition-transform">
                 ←
               </span>
-              <span className="h-7 w-7 rounded-full bg-zh-obsidian text-white text-xs font-semibold flex items-center justify-center shadow-sm">
-                {session.merchant.name.slice(0, 1).toUpperCase()}
+              <span
+                className="h-7 w-7 rounded-full bg-zh-obsidian text-white text-xs font-semibold flex items-center justify-center shadow-sm overflow-hidden"
+                style={safeMerchantAccent ? { backgroundColor: safeMerchantAccent } : undefined}
+              >
+                {isWhitelabel &&
+                session.merchant.brand_logo_url &&
+                /^https:\/\//i.test(session.merchant.brand_logo_url) ? (
+                  <img
+                    src={session.merchant.brand_logo_url}
+                    alt={session.merchant.name}
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  session.merchant.name.slice(0, 1).toUpperCase()
+                )}
               </span>
               <span className="font-semibold text-zh-obsidian">{session.merchant.name}</span>
               <span className="rounded bg-zh-emeraldSoft border border-emerald-200 text-zh-emeraldDark px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide">
@@ -747,33 +810,45 @@ export default function HostedCheckoutSessionPage() {
         </div>
 
         <div className="max-w-md mx-auto md:mx-0 md:ml-auto w-full mt-10 pt-4 border-t border-zh-border flex items-center justify-between text-xs text-zh-muted">
-          <span className="inline-flex items-center gap-2">
-            <span>
-              Powered by <strong className="text-zh-obsidian">Zerohold</strong>
+          {isWhitelabel ? (
+            <span className="inline-flex items-center gap-1.5 font-medium text-zh-slate">
+              <span
+                className="h-2 w-2 rounded-full bg-zh-emerald"
+                style={safeMerchantAccent ? { backgroundColor: safeMerchantAccent } : undefined}
+              />
+              <span>Direct Non-Custodial Settlement · Verified On-Chain</span>
             </span>
-            <span className="text-slate-300">·</span>
-            <a
-              href="https://mosiken.org"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 hover:opacity-80"
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#0A0F14" strokeWidth={2.2} aria-hidden="true">
-                <path d="M12 2.5a9.5 9.5 0 1 0 9.5 9.5" />
-                <path d="M12 7.5a4.5 4.5 0 1 1-4.5 4.5" />
-                <circle cx="12" cy="12" r="1.7" fill="#C4117C" stroke="none" />
-              </svg>
-              <span className="font-extrabold uppercase tracking-[0.07em] text-[10.5px] text-[#0A0F14]">Mosiken LLC</span>
-            </a>
-          </span>
-          <div className="flex items-center gap-3">
-            <a href={`${MARKETING_URL}/legal/terms`} target="_blank" rel="noopener noreferrer" className="hover:text-zh-obsidian">
-              Terms
-            </a>
-            <a href={`${MARKETING_URL}/legal/privacy`} target="_blank" rel="noopener noreferrer" className="hover:text-zh-obsidian">
-              Privacy
-            </a>
-          </div>
+          ) : (
+            <>
+              <span className="inline-flex items-center gap-2">
+                <span>
+                  Powered by <strong className="text-zh-obsidian">Zerohold</strong>
+                </span>
+                <span className="text-slate-300">·</span>
+                <a
+                  href="https://mosiken.org"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 hover:opacity-80"
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#0A0F14" strokeWidth={2.2} aria-hidden="true">
+                    <path d="M12 2.5a9.5 9.5 0 1 0 9.5 9.5" />
+                    <path d="M12 7.5a4.5 4.5 0 1 1-4.5 4.5" />
+                    <circle cx="12" cy="12" r="1.7" fill="#C4117C" stroke="none" />
+                  </svg>
+                  <span className="font-extrabold uppercase tracking-[0.07em] text-[10.5px] text-[#0A0F14]">Mosiken LLC</span>
+                </a>
+              </span>
+              <div className="flex items-center gap-3">
+                <a href={`${MARKETING_URL}/legal/terms`} target="_blank" rel="noopener noreferrer" className="hover:text-zh-obsidian">
+                  Terms
+                </a>
+                <a href={`${MARKETING_URL}/legal/privacy`} target="_blank" rel="noopener noreferrer" className="hover:text-zh-obsidian">
+                  Privacy
+                </a>
+              </div>
+            </>
+          )}
         </div>
       </aside>
 
@@ -905,6 +980,38 @@ export default function HostedCheckoutSessionPage() {
                   </div>
                 )}
               </div>
+
+              {/* Quick Email Cryptographic Receipt Trigger */}
+              <form onSubmit={handleSendEmailReceipt} className="mb-6 space-y-2 text-xs">
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    required
+                    type="email"
+                    value={receiptEmailInput}
+                    onChange={(e) => setReceiptEmailInput(e.target.value)}
+                    placeholder="you@company.com (email receipt)"
+                    className="flex-1 rounded-xl border border-emerald-200 bg-white px-3.5 py-2.5 text-xs text-zh-obsidian focus:outline-none focus:ring-2 focus:ring-zh-emerald/30"
+                  />
+                  <button
+                    type="submit"
+                    disabled={sendingReceiptEmail || !receiptEmailInput.trim()}
+                    className="rounded-xl bg-white hover:bg-zh-canvas border border-emerald-300 text-zh-emeraldDark font-semibold px-4 py-2.5 transition disabled:opacity-60 whitespace-nowrap"
+                  >
+                    {sendingReceiptEmail ? "Sending…" : "✉ Email Cryptographic Receipt"}
+                  </button>
+                </div>
+                {receiptEmailStatus && (
+                  <div
+                    className={`rounded-lg px-3 py-2 border text-[11px] ${
+                      receiptEmailStatus.type === "ok"
+                        ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                        : "bg-red-50 border-red-200 text-red-700"
+                    }`}
+                  >
+                    {receiptEmailStatus.text}
+                  </div>
+                )}
+              </form>
 
               <a
                 href={sanitizeRedirectHref(session.success_url)}

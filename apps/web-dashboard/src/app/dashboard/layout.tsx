@@ -12,7 +12,7 @@ const NAV_ITEMS = [
   { href: "/dashboard/payments", index: "02", label: "Payments & CSV", badge: null },
   { href: "/dashboard/wallets", index: "03", label: "Wallets & AML Radar", badge: "AML" },
   { href: "/dashboard/developers", index: "04", label: "API Keys & Webhooks", badge: null },
-  { href: "/dashboard/credits", index: "05", label: "Fee Mode", badge: "0 bps" },
+  { href: "/dashboard/credits", index: "05", label: "Plans & Fee Mode", badge: "PRO" },
   { href: "/dashboard/x402", index: "06", label: "Mandates & x402", badge: "402" },
 ];
 
@@ -29,11 +29,27 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const [merchants, setMerchants] = useState<MerchantSummary[]>([]);
   const [activeMerchantId, setActiveMerchantId] = useState<string>("");
 
-  // Unified Welcome Auth Modal ("register" | "login")
-  const [authModalMode, setAuthModalMode] = useState<"register" | "login" | null>(null);
+  // Unified Welcome Auth Modal ("register" | "login" | "recover")
+  const [authModalMode, setAuthModalMode] = useState<"register" | "login" | "recover" | null>(null);
   const [signInSecretKey, setSignInSecretKey] = useState("");
   const [signInSubmitting, setSignInSubmitting] = useState(false);
   const [signInError, setSignInError] = useState<string | null>(null);
+
+  // Self-Serve Email OTP + TOTP 2FA API Key Recovery
+  const [recoverStep, setRecoverStep] = useState<"request" | "confirm">("request");
+  const [recEmail, setRecEmail] = useState("");
+  const [recEmailOtp, setRecEmailOtp] = useState("");
+  const [recTotpCode, setRecTotpCode] = useState("");
+  const [recTotpRequired, setRecTotpRequired] = useState(false);
+  const [recDeliveryProvider, setRecDeliveryProvider] = useState<string | null>(null);
+  const [recSubmitting, setRecSubmitting] = useState(false);
+  const [recError, setRecError] = useState<string | null>(null);
+  const [recoveredCredentials, setRecoveredCredentials] = useState<{
+    merchantId: string;
+    name: string;
+    publishable_key: string;
+    secret_key: string;
+  } | null>(null);
 
   // Instant Cryptographic Self-Serve Onboarding (with Mandatory ToS & Prohibited Use Attestation)
   const [regName, setRegName] = useState("");
@@ -157,6 +173,80 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     setActiveMerchantId("");
     setMerchants([]);
     setAuthModalMode("login");
+  }
+
+  function openRecoverTab() {
+    setRecError(null);
+    setRecoverStep("request");
+    setRecEmailOtp("");
+    setRecTotpCode("");
+    setRecTotpRequired(false);
+    setRecDeliveryProvider(null);
+    setRecoveredCredentials(null);
+    setAuthModalMode("recover");
+  }
+
+  async function handleRecoveryRequest(e: React.FormEvent) {
+    e.preventDefault();
+    setRecSubmitting(true);
+    setRecError(null);
+    try {
+      const res = await fetch(`${API_URL}/v1/merchants/recovery/request`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: recEmail.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error?.message ?? "Unable to request recovery code");
+      }
+      setRecTotpRequired(Boolean(data.totp_required));
+      setRecDeliveryProvider(data.delivery_provider ?? null);
+      setRecoverStep("confirm");
+    } catch (err: unknown) {
+      setRecError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRecSubmitting(false);
+    }
+  }
+
+  async function handleRecoveryConfirm(e: React.FormEvent) {
+    e.preventDefault();
+    setRecSubmitting(true);
+    setRecError(null);
+    try {
+      const res = await fetch(`${API_URL}/v1/merchants/recovery/confirm`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: recEmail.trim(),
+          email_otp: recEmailOtp.trim(),
+          ...(recTotpCode.trim() ? { totp_code: recTotpCode.trim() } : {}),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error?.message ?? "Recovery verification failed");
+      }
+      const secretKey: string = data.credentials?.secret_key ?? data.secret_key ?? "";
+      const publishableKey: string = data.credentials?.publishable_key ?? data.publishable_key ?? "";
+      setRecoveredCredentials({
+        merchantId: data.merchant?.id ?? "",
+        name: data.merchant?.name ?? "Workspace",
+        publishable_key: publishableKey,
+        secret_key: secretKey,
+      });
+      if (data.merchant?.id) {
+        setActiveMerchantId(data.merchant.id);
+        await loadMerchants(false);
+      }
+    } catch (err: unknown) {
+      setRecError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRecSubmitting(false);
+    }
   }
 
   async function handleSelfServeOnboarding(e: React.FormEvent) {
@@ -410,12 +500,12 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         <main className="flex-1 px-6 lg:px-10 py-8 max-w-6xl w-full">{children}</main>
       </div>
 
-      {/* UNIFIED 2-TAB ONBOARDING & API KEY LOGIN MODAL */}
+      {/* UNIFIED 3-TAB ONBOARDING, API KEY LOGIN & EMAIL+2FA RECOVERY MODAL */}
       {authModalMode !== null && (
         <div className="fixed inset-0 z-50 bg-zh-obsidian/55 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
           <div className="max-w-lg w-full rounded-2xl bg-white border border-zh-border shadow-zh-elevated p-6 my-8">
-            <div className="flex items-center justify-between mb-4">
-              <div className="inline-flex rounded-full bg-zh-canvas border border-zh-border p-1 text-xs">
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <div className="inline-flex flex-wrap rounded-2xl sm:rounded-full bg-zh-canvas border border-zh-border p-1 text-xs gap-0.5">
                 <button
                   type="button"
                   onClick={() => {
@@ -423,7 +513,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                     setRegError(null);
                     setAuthModalMode("register");
                   }}
-                  className={`rounded-full px-3.5 py-1.5 font-semibold transition ${
+                  className={`rounded-full px-3 py-1.5 font-semibold transition ${
                     authModalMode === "register"
                       ? "bg-zh-obsidian text-white"
                       : "text-zh-slate hover:text-zh-obsidian"
@@ -437,7 +527,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                     setSignInError(null);
                     setAuthModalMode("login");
                   }}
-                  className={`rounded-full px-3.5 py-1.5 font-semibold transition ${
+                  className={`rounded-full px-3 py-1.5 font-semibold transition ${
                     authModalMode === "login"
                       ? "bg-zh-obsidian text-white"
                       : "text-zh-slate hover:text-zh-obsidian"
@@ -445,12 +535,23 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                 >
                   Sign In with API Key
                 </button>
+                <button
+                  type="button"
+                  onClick={openRecoverTab}
+                  className={`rounded-full px-3 py-1.5 font-semibold transition ${
+                    authModalMode === "recover"
+                      ? "bg-zh-obsidian text-white"
+                      : "text-zh-slate hover:text-zh-obsidian"
+                  }`}
+                >
+                  Recover Key
+                </button>
               </div>
               <button
                 type="button"
                 onClick={() => setAuthModalMode(null)}
                 aria-label="Close modal"
-                className="text-zh-muted hover:text-zh-obsidian text-sm font-bold px-1.5"
+                className="text-zh-muted hover:text-zh-obsidian text-sm font-bold px-1.5 shrink-0"
               >
                 ✕
               </button>
@@ -489,7 +590,189 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                 >
                   {signInSubmitting ? "Verifying SHA-256 Key…" : "Sign In to Workspace →"}
                 </button>
+                <div className="pt-1 text-center">
+                  <button
+                    type="button"
+                    onClick={openRecoverTab}
+                    className="text-xs font-semibold text-zh-emeraldDark hover:underline"
+                  >
+                    Lost your API key? Recover via Email + 2FA →
+                  </button>
+                </div>
               </form>
+            ) : authModalMode === "recover" ? (
+              recoveredCredentials ? (
+                <div className="space-y-4 text-xs">
+                  <div className="rounded-xl bg-zh-emeraldSoft border border-emerald-200 p-4 text-emerald-950">
+                    <strong>API Key Rolled &amp; Session Restored!</strong> Your previous secret key has been invalidated. Copy your newly rolled one-time{" "}
+                    <code className="font-mono">zh_mk_live_...</code> Secret Key now.
+                  </div>
+                  <div className="space-y-2.5">
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="font-semibold text-zh-obsidian">
+                          New Merchant Secret Key (Shown Once — Save Now)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => copyCredential("rec_sk", recoveredCredentials.secret_key)}
+                          className="text-zh-emeraldDark font-semibold hover:underline"
+                        >
+                          {copiedKeyField === "rec_sk" ? "✓ Copied" : "Copy"}
+                        </button>
+                      </div>
+                      <code className="block rounded-lg bg-zh-obsidian text-emerald-300 p-2.5 font-mono break-all">
+                        {recoveredCredentials.secret_key}
+                      </code>
+                    </div>
+                    {recoveredCredentials.publishable_key && (
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="font-semibold text-zh-muted">Publishable Key</span>
+                          <button
+                            type="button"
+                            onClick={() => copyCredential("rec_pk", recoveredCredentials.publishable_key)}
+                            className="text-zh-emeraldDark font-semibold hover:underline"
+                          >
+                            {copiedKeyField === "rec_pk" ? "✓ Copied" : "Copy"}
+                          </button>
+                        </div>
+                        <code className="block rounded-lg bg-zh-canvas border border-zh-border p-2.5 font-mono break-all">
+                          {recoveredCredentials.publishable_key}
+                        </code>
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthModalMode(null);
+                      window.location.reload();
+                    }}
+                    className="w-full rounded-xl bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-semibold py-3 transition"
+                  >
+                    Enter {recoveredCredentials.name} Console →
+                  </button>
+                </div>
+              ) : recoverStep === "request" ? (
+                <form onSubmit={handleRecoveryRequest} className="space-y-4 text-xs">
+                  <p className="text-zh-slate leading-relaxed">
+                    Enter your workspace contact email to receive a 6-digit verification code. If Authenticator 2FA (TOTP) is enabled on your workspace, both codes are required to roll a replacement{" "}
+                    <code className="text-zh-emeraldDark font-mono">zh_mk_live_...</code> key.
+                  </p>
+                  {recError && (
+                    <div className="rounded-lg bg-red-50 border border-red-200 p-3 text-red-700">
+                      {recError}
+                    </div>
+                  )}
+                  <div>
+                    <label className="block font-semibold text-zh-obsidian mb-1">
+                      Workspace Contact Email
+                    </label>
+                    <input
+                      required
+                      type="email"
+                      value={recEmail}
+                      onChange={(e) => setRecEmail(e.target.value)}
+                      placeholder="billing@yourdomain.com"
+                      className="w-full rounded-lg border border-zh-border px-3 py-2.5"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={recSubmitting}
+                    className="w-full rounded-xl bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-semibold py-3 transition disabled:opacity-60"
+                  >
+                    {recSubmitting ? "Sending 6-Digit Email Code…" : "Send 6-Digit Verification Code →"}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleRecoveryConfirm} className="space-y-4 text-xs">
+                  <div className="rounded-xl bg-zh-canvas border border-zh-border p-3 flex items-center justify-between gap-2">
+                    <div className="text-zh-slate">
+                      Verification code sent to <strong className="text-zh-obsidian">{recEmail}</strong>
+                      {recDeliveryProvider ? (
+                        <span className="ml-1.5 font-mono text-[10px] text-zh-muted">
+                          ({recDeliveryProvider})
+                        </span>
+                      ) : null}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecError(null);
+                        setRecoverStep("request");
+                      }}
+                      className="text-[11px] font-semibold text-zh-emeraldDark hover:underline shrink-0"
+                    >
+                      Change email
+                    </button>
+                  </div>
+
+                  {recError && (
+                    <div className="rounded-lg bg-red-50 border border-red-200 p-3 text-red-700">
+                      {recError}
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block font-semibold text-zh-obsidian mb-1">
+                      6-Digit Email Verification Code
+                    </label>
+                    <input
+                      required
+                      inputMode="numeric"
+                      maxLength={6}
+                      pattern="[0-9]{6}"
+                      autoComplete="one-time-code"
+                      value={recEmailOtp}
+                      onChange={(e) => setRecEmailOtp(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      placeholder="123456"
+                      className="w-full rounded-lg border border-zh-border px-3 py-2.5 font-mono tracking-widest text-sm"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="font-semibold text-zh-obsidian">
+                        6-Digit Authenticator TOTP Code
+                      </label>
+                      <span
+                        className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                          recTotpRequired
+                            ? "bg-amber-100 text-amber-900 border border-amber-200"
+                            : "bg-zh-canvas text-zh-muted border border-zh-border"
+                        }`}
+                      >
+                        {recTotpRequired ? "2FA Required" : "Required if 2FA Active"}
+                      </span>
+                    </div>
+                    <input
+                      required={recTotpRequired}
+                      inputMode="numeric"
+                      maxLength={6}
+                      pattern="[0-9]{6}"
+                      autoComplete="off"
+                      value={recTotpCode}
+                      onChange={(e) => setRecTotpCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      placeholder={
+                        recTotpRequired
+                          ? "6-digit Authenticator code (Required)"
+                          : "6-digit Authenticator code (if 2FA enabled)"
+                      }
+                      className="w-full rounded-lg border border-zh-border px-3 py-2.5 font-mono tracking-widest text-sm"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={recSubmitting || recEmailOtp.length < 6 || (recTotpRequired && recTotpCode.length < 6)}
+                    className="w-full rounded-xl bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-semibold py-3 transition disabled:opacity-60"
+                  >
+                    {recSubmitting ? "Verifying & Rolling Secret Key…" : "Verify & Roll New API Key →"}
+                  </button>
+                </form>
+              )
             ) : newCredentials ? (
               <div className="space-y-4">
                 <div className="rounded-xl bg-zh-emeraldSoft border border-emerald-200 p-4 text-xs text-emerald-950">
