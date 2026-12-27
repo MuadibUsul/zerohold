@@ -8,12 +8,12 @@ import { SITE } from "@/lib/site";
 export const metadata: Metadata = {
   title: "Quickstart & API Documentation",
   description:
-    "Accept non-custodial USDC and USDT payments in 3 minutes. Generate no-code hosted payment links, call POST /v1/checkout/sessions, verify HMAC-SHA256 webhooks, and gate AI APIs via HTTP 402.",
+    "Accept non-custodial USDC, USDT, and 1:1 native Circle EURC payments in 3 minutes. Integrate POST /v1/checkout/sessions, ERC-7683 Cross-Chain Intents (/v1/intents), HMAC-SHA256 webhooks, and HTTP 402 AI agent passes.",
   alternates: { canonical: "/docs" },
   openGraph: {
     title: "Zerohold Quickstart & API Documentation",
     description:
-      "3-minute integration guide for non-custodial USDC/USDT payment links, REST API sessions, HMAC webhooks, and HTTP 402 AI agent micropayments.",
+      "3-minute integration guide for non-custodial USDC/USDT/EURC payment links, ERC-7683 cross-chain intents, REST API sessions, HMAC webhooks, and HTTP 402 AI agent micropayments.",
     url: "/docs",
     type: "article",
   },
@@ -22,9 +22,12 @@ export const metadata: Metadata = {
 const CREATE_SESSION_CURL = `curl --request POST \\
   --url https://api.zeroholdpay.com/v1/checkout/sessions \\
   --header 'Authorization: Bearer zh_mk_live_your_secret_key' \\
+  --header 'Idempotency-Key: idem_ord_2048' \\
   --header 'Content-Type: application/json' \\
   --data '{
-    "amount_usd": "149.00",
+    "amount": "149.00",
+    "currency": "EUR",
+    "invoice_number": "INV-2026-2048",
     "client_reference_id": "ord_2048",
     "customer_email": "buyer@company.com",
     "description": "Pro Annual Subscription",
@@ -36,10 +39,13 @@ const CREATE_SESSION_RESPONSE = `{
   "id": "zh_cs_live_9f82c1d4b0e7...",
   "url": "https://checkout.zeroholdpay.com/c/zh_cs_live_9f82c1d4b0e7...",
   "status": "OPEN",
-  "amount_usd": "149.00",
+  "presentment_currency": "EUR",
+  "presentment_display": "€149.00 EUR",
+  "amount_usd": "161.67",
+  "invoice_number": "INV-2026-2048",
   "fee_routing_mode": "SAAS_DIRECT",
   "fee_bps": 0,
-  "expires_at": "2026-12-13T08:30:00.000Z"
+  "expires_at": "2026-12-27T08:30:00.000Z"
 }`;
 
 const WEBHOOK_SDK_CODE = `import { verifyZeroholdWebhook } from "@zerohold/sdk";
@@ -85,12 +91,36 @@ export function verifySignatureManual(rawBody: string, header: string, webhookSe
   return crypto.timingSafeEqual(Buffer.from(signatureHex, "hex"), Buffer.from(expectedHex, "hex"));
 }`;
 
+const ERC7683_INTENT_FLOW_CODE = `// 1. Quote an ERC-7683 Cross-Chain Intent (e.g. Optimism USDC -> Base USDC/EURC into Merchant Safe)
+const quoteRes = await fetch("https://api.zeroholdpay.com/v1/checkout/sessions/zh_cs_live_.../quote-router", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    chain: "base",
+    token_symbol: "EURC",          // Official Circle EURC (1:1 zero-FX when session currency === "EUR")
+    source_chain: "optimism-usdc", // Triggers ERC-7683 Across / Relay non-custodial intent quote
+    payer_address: "0xBuyerAddress"
+  }),
+});
+const { native_fx_parity, cross_chain_relay } = await quoteRes.json();
+// cross_chain_relay -> { intent_id: "zh_intent_...", standard: "ERC-7683", spoke_pool_address, erc7683_order_hash, target_router_calldata }
+
+// 2. List workspace intents or confirm solver fill via @zerohold/sdk (/v1/intents)
+const { intents } = await zerohold.intents.list();
+await zerohold.intents.confirmFill(cross_chain_relay.intent_id, {
+  origin_tx_hash: "0xOriginDepositTxHash...",
+  fill_tx_hash: "0xDestinationRouterFillTxHash...",
+  solver_address: "0xSolverRelayerAddress..." // Screened against OFAC/KYT before marking PAID
+});`;
+
 const X402_MIDDLEWARE_CODE = `import { withZerohold402 } from "@zerohold/sdk";
 
-// Charges $0.005 USDC per AI / MCP tool invocation with HTTP 451 Geo-IP & OFAC/KYT pre-screening
+// Supports single-tx proofs (X-Zerohold-402-Payment) AND sub-2ms Agent Session Passes (X-Zerohold-402-Session)
 export const POST = withZerohold402({
   priceUsd: 0.005,
-  apiUrl: "https://api.zeroholdpay.com",
+  chain: "base",
+  merchantWallet: "0xYourColdOrSafeMultisigAddress",
+  apiBaseUrl: "https://api.zeroholdpay.com",
   apiKey: process.env.ZEROHOLD_API_KEY!,
 })(async (req, paymentReceipt) => {
   const prompt = await req.json();
@@ -178,6 +208,9 @@ export default function DocsQuickstartPage() {
             <a href="#api-quickstart" className="block text-zh-slate hover:text-zh-emeraldDark transition">
               Track B · REST API &amp; SDK
             </a>
+            <a href="#eurc-intents" className="block text-zh-slate hover:text-zh-emeraldDark transition">
+              EURC 1:1 &amp; ERC-7683 Intents
+            </a>
             <a href="#webhooks" className="block text-zh-slate hover:text-zh-emeraldDark transition">
               Webhook HMAC Verification
             </a>
@@ -205,7 +238,7 @@ export default function DocsQuickstartPage() {
               3-Minute Integration Guide
             </p>
             <h1 className="text-[36px] sm:text-[46px] font-normal tracking-[-0.034em] leading-[1.08] text-zh-obsidian">
-              Start accepting direct-to-wallet USDC &amp; USDT
+              Start accepting direct-to-wallet USDC, USDT &amp; 1:1 EURC
             </h1>
             <p className="text-[16.5px] text-zh-slate leading-[1.65]">
               Zerohold is non-custodial payment routing software. Unlike custodial processors that hold your balance and
@@ -308,6 +341,32 @@ export default function DocsQuickstartPage() {
             </div>
           </section>
 
+          {/* NATIVE EURC 1:1 PARITY & ERC-7683 CROSS-CHAIN INTENTS */}
+          <section id="eurc-intents" className="space-y-5">
+            <span className="inline-block rounded-full bg-zh-emeraldSoft border border-emerald-200 px-3 py-1 font-mono text-[11px] font-semibold text-zh-emeraldDark">
+              Euro Clearing &amp; Cross-Chain Solvers · Zero Custody
+            </span>
+            <h2 className="text-2xl font-semibold tracking-tight text-zh-obsidian">
+              Native Circle EURC (1:1 Zero-FX) &amp; ERC-7683 Cross-Chain Intents (<code className="font-mono text-lg">/v1/intents</code>)
+            </h2>
+            <p className="text-sm text-zh-slate leading-relaxed">
+              When a checkout session is denominated in <code className="font-mono">EUR</code>, Zerohold automatically unlocks{" "}
+              <strong className="text-zh-obsidian">1:1 native EURC zero-FX parity</strong> (<code className="font-mono">native_fx_parity: true</code>) on{" "}
+              <strong>Base</strong> (<code className="font-mono">0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42</code>, EIP-2612 single-signature Permit) and{" "}
+              <strong>Solana</strong> (<code className="font-mono">HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr</code>, 1-Leg native SPL atomic transfer) — so a{" "}
+              <code className="font-mono">€149.00 EUR</code> invoice settles as exact <code className="font-mono">149.00 EURC</code> with 0.00% FX conversion spread.
+            </p>
+            <p className="text-sm text-zh-slate leading-relaxed">
+              Buyers holding liquidity on external chains (Ethereum ETH, Optimism USDC, Solana USDT) can route directly into your single bound Safe multisig via{" "}
+              <strong className="text-zh-obsidian">ERC-7683 Non-Custodial Cross-Chain Intent Orders</strong>. Passing <code className="font-mono">source_chain</code> to{" "}
+              <code className="font-mono">POST /v1/checkout/sessions/:id/quote-router</code> generates a deterministic <code className="font-mono">erc7683_order_hash</code>, official Across SpokePool v3 / Relay Depository address, and ABI-encoded <code className="font-mono">ZeroholdRouter.payOrder</code> target calldata (<code className="font-mono">zh_intent_...</code>), queryable via{" "}
+              <code className="font-mono">GET /v1/intents</code>, <code className="font-mono">GET /v1/checkout/sessions/:id/intent</code>, and verified on-chain via{" "}
+              <code className="font-mono">POST /v1/intents/:intentId/confirm-fill</code>.
+            </p>
+
+            <CopyCodeBlock title="Native EURC 1:1 Parity & ERC-7683 Intent Settlement (/v1/intents)" code={ERC7683_INTENT_FLOW_CODE} />
+          </section>
+
           {/* WEBHOOK VERIFICATION */}
           <section id="webhooks" className="space-y-5">
             <h2 className="text-2xl font-semibold tracking-tight text-zh-obsidian">
@@ -363,13 +422,13 @@ export default function DocsQuickstartPage() {
                 <tbody className="divide-y divide-zh-border/70 font-mono text-zh-obsidian">
                   <tr>
                     <td className="py-2.5 pr-4">Base (8453)</td>
-                    <td className="py-2.5 pr-4">USDC</td>
+                    <td className="py-2.5 pr-4">USDC, EURC (Permit)</td>
                     <td className="py-2.5 pr-4">3 blocks (~6s)</td>
-                    <td className="py-2.5">Browser Wallet + CEX Direct (.xxxx)</td>
+                    <td className="py-2.5">Browser Wallet + ERC-7683 Intents + CEX Direct (.xxxx)</td>
                   </tr>
                   <tr>
                     <td className="py-2.5 pr-4">Solana Mainnet</td>
-                    <td className="py-2.5 pr-4">USDC, USDT</td>
+                    <td className="py-2.5 pr-4">USDC, USDT, EURC</td>
                     <td className="py-2.5 pr-4">Finalized (~12s)</td>
                     <td className="py-2.5">1-Leg SPL Wallet + CEX Direct (.xxxx)</td>
                   </tr>
@@ -377,7 +436,7 @@ export default function DocsQuickstartPage() {
                     <td className="py-2.5 pr-4">Arbitrum One (42161)</td>
                     <td className="py-2.5 pr-4">USDC, USDT</td>
                     <td className="py-2.5 pr-4">5 blocks (~2s)</td>
-                    <td className="py-2.5">Browser Wallet + CEX Direct (.xxxx)</td>
+                    <td className="py-2.5">Browser Wallet + ERC-7683 Intents + CEX Direct (.xxxx)</td>
                   </tr>
                   <tr>
                     <td className="py-2.5 pr-4">BNB Chain (56)</td>
@@ -397,11 +456,11 @@ export default function DocsQuickstartPage() {
 
             <ul className="space-y-2 text-xs text-zh-slate pt-2 border-t border-zh-border">
               <li>
-                <strong className="text-zh-obsidian">1. Enable TOTP 2FA Wallet Lock:</strong> In{" "}
+                <strong className="text-zh-obsidian">1. Enable TOTP 2FA Wallet Lock &amp; AML Radar Policy:</strong> In{" "}
                 <Link href="/dashboard/wallets" className="text-zh-emeraldDark underline">
-                  Console → Wallets &amp; 2FA
+                  Console → Wallets &amp; AML Radar
                 </Link>
-                , activate RFC 6238 authenticator protection so payout addresses can never be altered even if an API key leaks.
+                , activate RFC 6238 authenticator protection, configure 1h anti-structuring / 24h velocity caps (<code className="font-mono">/v1/compliance/policy</code>), and manage zero-restart address blacklists (<code className="font-mono">/v1/compliance/denylist</code>).
               </li>
               <li>
                 <strong className="text-zh-obsidian">2. Bind Both EVM &amp; Solana Public Addresses:</strong> Adding a Solana public key alongside your EVM address unlocks sub-millicent Solana USDC/USDT settlement on every checkout link.

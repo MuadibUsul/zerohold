@@ -10,6 +10,7 @@ import {
 } from "@zerohold/db";
 import Zerohold, {
   buildAgent402RequestHeaders,
+  buildAgent402SessionHeaders,
   encodeAgent402PaymentHeader,
 } from "@zerohold/sdk";
 import { createApiApp } from "./index.js";
@@ -725,6 +726,857 @@ describe("@zerohold/api-gateway v2 compliance, dual fee routing & security flows
       }
       expect(lastFailureStatus).toBe(429);
       expect(DEMO_MERCHANT_ID).toBe("merch_sandbox_01");
+    } finally {
+      await db.end();
+    }
+  }, 30_000);
+
+  it("supports v3 Global Clearing: Idempotency-Key safety, Multi-Currency (EUR/JPY), Cryptographic Receipts, Reusable Payment Links, and sub-2ms x402 Agent Session Passes", async () => {
+    const db = createDbPool({ databaseUrl: "memory://" });
+    try {
+      await runMigrations(db);
+      await seedSupportedTokens(db);
+      await seedDemoMerchant(db);
+
+      const AGENT_FUNDING_TX = `0x${"c3".repeat(32)}`;
+      const app = createApiApp(db, {
+        checkoutBaseUrl: "http://localhost:3001",
+        oracleReader: async () => false,
+        onchainTransferVerifier: async ({ txHash, minRawAmount }) => ({
+          verified: txHash.toLowerCase() === AGENT_FUNDING_TX,
+          actualRawAmount: txHash.toLowerCase() === AGENT_FUNDING_TX ? minRawAmount : 0n,
+          payerAddress: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        }),
+      });
+
+      // 1. Multi-Currency EUR checkout session + Stripe-grade Idempotency-Key replay & 409 mismatch guard
+      const eurPayload = {
+        amount: "100.00",
+        currency: "EUR",
+        invoice_number: "INV-EU-2046",
+        description: "European Enterprise AI Seat",
+        success_url: "http://localhost:3000/ok",
+        cancel_url: "http://localhost:3000/cancel",
+      };
+      const idemRes1 = await app.request("/v1/checkout/sessions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${DEMO_MERCHANT_SECRET_KEY}`,
+          "idempotency-key": "idem_eur_order_001",
+        },
+        body: JSON.stringify(eurPayload),
+      });
+      expect(idemRes1.status).toBe(201);
+      const eurSession1 = (await idemRes1.json()) as {
+        id: string;
+        presentment_currency: string;
+        presentment_display: string;
+        amount_usd: string;
+        invoice_number: string;
+      };
+      expect(eurSession1.presentment_currency).toBe("EUR");
+      expect(eurSession1.presentment_display).toBe("€100.00 EUR");
+      expect(eurSession1.amount_usd).toBe("108.50");
+      expect(eurSession1.invoice_number).toBe("INV-EU-2046");
+
+      // Exact retry with same Idempotency-Key returns identical session ID without creating duplicate
+      const idemRes2 = await app.request("/v1/checkout/sessions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${DEMO_MERCHANT_SECRET_KEY}`,
+          "idempotency-key": "idem_eur_order_001",
+        },
+        body: JSON.stringify(eurPayload),
+      });
+      expect(idemRes2.status).toBe(201);
+      expect(idemRes2.headers.get("x-zerohold-idempotent-replayed")).toBe("true");
+      const eurSession2 = (await idemRes2.json()) as { id: string };
+      expect(eurSession2.id).toBe(eurSession1.id);
+
+      // Reusing same Idempotency-Key with different amount MUST fail with 409 Conflict
+      const idemMismatch = await app.request("/v1/checkout/sessions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${DEMO_MERCHANT_SECRET_KEY}`,
+          "idempotency-key": "idem_eur_order_001",
+        },
+        body: JSON.stringify({ ...eurPayload, amount: "250.00" }),
+      });
+      expect(idemMismatch.status).toBe(409);
+
+      // 2. Cryptographic Receipt returns 409 before finality, then verified zh_rcpt_ after finality
+      const preReceipt = await app.request(`/v1/checkout/sessions/${eurSession1.id}/receipt`);
+      expect(preReceipt.status).toBe(409);
+
+      await app.request(`/v1/checkout/sessions/${eurSession1.id}/quote-router`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          chain: "base",
+          token_symbol: "USDC",
+          payer_address: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        }),
+      });
+      await app.request("/v1/demo/simulate-onchain", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session_id: eurSession1.id, scenario: "INSTANT_FINALIZE" }),
+      });
+
+      const finalReceiptRes = await app.request(`/v1/checkout/sessions/${eurSession1.id}/receipt`);
+      expect(finalReceiptRes.status).toBe(200);
+      const finalReceiptBody = (await finalReceiptRes.json()) as {
+        verified: boolean;
+        receipt: {
+          id: string;
+          invoice_number: string;
+          presentment: { formatted_amount: string };
+          cryptographic_proof: { attestation_signature: string };
+        };
+      };
+      expect(finalReceiptBody.verified).toBe(true);
+      expect(finalReceiptBody.receipt.id.startsWith("zh_rcpt_")).toBe(true);
+      expect(finalReceiptBody.receipt.invoice_number).toBe("INV-EU-2046");
+      expect(finalReceiptBody.receipt.presentment.formatted_amount).toBe("€100.00 EUR");
+      expect(
+        finalReceiptBody.receipt.cryptographic_proof.attestation_signature.startsWith("zh_att_v1_"),
+      ).toBe(true);
+
+      // 3. Reusable Multi-Buyer Global Payment Link (JPY zero-decimal currency)
+      const plCreate = await app.request("/v1/payment-links", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${DEMO_MERCHANT_SECRET_KEY}`,
+        },
+        body: JSON.stringify({
+          title: "Tokyo Cloud Annual",
+          amount: "15000",
+          currency: "JPY",
+          success_url: "http://localhost:3000/ok",
+          cancel_url: "http://localhost:3000/cancel",
+        }),
+      });
+      expect(plCreate.status).toBe(201);
+      const plBody = (await plCreate.json()) as { id: string; presentment_display: string };
+      expect(plBody.id.startsWith("zh_pl_")).toBe(true);
+      expect(plBody.presentment_display).toBe("¥15,000 JPY");
+
+      const spawn1 = await app.request(`/v1/payment-links/${plBody.id}/sessions`, { method: "POST" });
+      const spawn2 = await app.request(`/v1/payment-links/${plBody.id}/sessions`, { method: "POST" });
+      expect(spawn1.status).toBe(201);
+      expect(spawn2.status).toBe(201);
+      const sp1 = (await spawn1.json()) as { session_id: string };
+      const sp2 = (await spawn2.json()) as { session_id: string };
+      expect(sp1.session_id).not.toBe(sp2.session_id);
+
+      // 4. High-frequency non-custodial x402 Agent Session Pass ($0.010 funded -> 2 sub-2ms calls @ $0.005, 3rd call -> 402 depleted)
+      const createPassRes = await app.request("/v1/x402/sessions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${DEMO_MERCHANT_SECRET_KEY}`,
+          "x-zerohold-terms-accept": "v1",
+        },
+        body: JSON.stringify({
+          chain: "base",
+          payer_address: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          funding_tx_hash: AGENT_FUNDING_TX,
+          amount_usd: "0.01",
+          merchant_wallet: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        }),
+      });
+      expect(createPassRes.status).toBe(201);
+      const passBody = (await createPassRes.json()) as {
+        id: string;
+        session_pass_token: string;
+        remaining_micro_usd: string;
+      };
+      expect(passBody.id.startsWith("zh_x402_sess_")).toBe(true);
+      expect(passBody.session_pass_token.startsWith("zh_x402_pass_")).toBe(true);
+      expect(passBody.remaining_micro_usd).toBe("10000");
+
+      const passHeaders = buildAgent402SessionHeaders(passBody.session_pass_token);
+      const fastCall1 = await app.request("/v1/demo/mcp-ai-inference", { headers: passHeaders });
+      expect(fastCall1.status).toBe(200);
+      expect(fastCall1.headers.get("x-zerohold-402-remaining-micro-usd")).toBe("5000");
+
+      const fastCall2 = await app.request("/v1/demo/mcp-ai-inference", { headers: passHeaders });
+      expect(fastCall2.status).toBe(200);
+      expect(fastCall2.headers.get("x-zerohold-402-remaining-micro-usd")).toBe("0");
+
+      const depletedCall3 = await app.request("/v1/demo/mcp-ai-inference", { headers: passHeaders });
+      expect(depletedCall3.status).toBe(402);
+    } finally {
+      await db.end();
+    }
+  }, 30_000);
+
+  it("supports v4 Native EURC 1:1 Zero-FX Parity (Base & Solana) and ERC-7683 Non-Custodial Cross-Chain Intent Settlement", async () => {
+    const db = createDbPool({ databaseUrl: "memory://" });
+    try {
+      await runMigrations(db);
+      await seedSupportedTokens(db);
+      await seedDemoMerchant(db);
+
+      const VERIFIED_INTENT_FILL_TX = `0x${"d4".repeat(32)}`;
+      const ORIGIN_OPTIMISM_TX = `0x${"e5".repeat(32)}`;
+
+      const app = createApiApp(db, {
+        checkoutBaseUrl: "http://localhost:3001",
+        oracleReader: async () => false,
+        onchainTransferVerifier: async ({
+          chain,
+          txHash,
+          expectedTokenAddress,
+          expectedRecipient,
+          minRawAmount,
+        }) => {
+          const isMatch =
+            chain === "base" &&
+            txHash.toLowerCase() === VERIFIED_INTENT_FILL_TX &&
+            expectedTokenAddress.toLowerCase() === "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913" &&
+            expectedRecipient.toLowerCase() === "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+          return {
+            verified: isMatch,
+            actualRawAmount: isMatch ? minRawAmount : 0n,
+            payerAddress: "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+          };
+        },
+      });
+
+      const sdk = new Zerohold(DEMO_MERCHANT_SECRET_KEY, {
+        apiBaseUrl: "http://local.api",
+        fetchImpl: ((input, init) => {
+          const u = new URL(typeof input === "string" ? input : input.toString());
+          return app.request(u.pathname + u.search, init);
+        }) as typeof fetch,
+      });
+
+      // 0. Health capabilities & supported EURC contracts on Base + Solana
+      const healthRes = await app.request("/health");
+      expect(healthRes.status).toBe(200);
+      const healthJson = (await healthRes.json()) as {
+        capabilities: string[];
+        supportedTokens: Array<{ chain: string; symbol: string; token_address: string }>;
+      };
+      expect(healthJson.capabilities).toContain("NATIVE_EURC_PARITY");
+      expect(healthJson.capabilities).toContain("ERC7683_CROSS_CHAIN_INTENTS");
+      expect(
+        healthJson.supportedTokens.some(
+          (t) =>
+            t.chain === "base" &&
+            t.symbol === "EURC" &&
+            t.token_address.toLowerCase() === "0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42",
+        ),
+      ).toBe(true);
+      expect(
+        healthJson.supportedTokens.some(
+          (t) =>
+            t.chain === "solana" &&
+            t.symbol === "EURC" &&
+            t.token_address === "HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr",
+        ),
+      ).toBe(true);
+
+      // 1. 100.00 EUR checkout session quoted in EURC on Base AND Solana -> exact 100.00 EURC (100000000 raw, zero FX spread!)
+      const eurSession = await sdk.checkout.sessions.create({
+        amount: "100.00",
+        currency: "EUR",
+        preferred_chain: "base",
+        preferred_token: "EURC",
+        description: "Berlin AI Enterprise Annual Seat",
+        success_url: "http://localhost:3000/ok",
+        cancel_url: "http://localhost:3000/cancel",
+      });
+      expect(eurSession.presentment_currency).toBe("EUR");
+      expect(eurSession.presentment_amount_minor).toBe("10000");
+
+      // Base EURC quote -> 100000000 raw (100.00 EURC), native_fx_parity: true
+      const baseEurcRes = await app.request(
+        `/v1/checkout/sessions/${eurSession.id}/quote-router`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            chain: "base",
+            token_symbol: "EURC",
+            payer_address: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          }),
+        },
+      );
+      expect(baseEurcRes.status).toBe(200);
+      const baseEurcBody = (await baseEurcRes.json()) as {
+        native_fx_parity: boolean;
+        display_amount: string;
+        supports_eip2612_permit: boolean;
+        quote: { totalAmount: string; merchantNetAmount: string; feeAmount: string };
+      };
+      expect(baseEurcBody.native_fx_parity).toBe(true);
+      expect(baseEurcBody.display_amount).toBe("100.00");
+      expect(baseEurcBody.supports_eip2612_permit).toBe(true);
+      expect(baseEurcBody.quote.totalAmount).toBe("100000000");
+      expect(baseEurcBody.quote.merchantNetAmount).toBe("100000000");
+      expect(baseEurcBody.quote.feeAmount).toBe("0");
+
+      // Solana EURC quote -> 100000000 raw (100.00 EURC), 1-leg SPL, native_fx_parity: true
+      const solEurcRes = await app.request(
+        `/v1/checkout/sessions/${eurSession.id}/quote-router`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            chain: "solana",
+            token_symbol: "EURC",
+          }),
+        },
+      );
+      expect(solEurcRes.status).toBe(200);
+      const solEurcBody = (await solEurcRes.json()) as {
+        native_fx_parity: boolean;
+        display_amount: string;
+        total_raw_amount: string;
+        merchant_net_raw_amount: string;
+        transfer_legs: number;
+      };
+      expect(solEurcBody.native_fx_parity).toBe(true);
+      expect(solEurcBody.display_amount).toBe("100.00");
+      expect(solEurcBody.total_raw_amount).toBe("100000000");
+      expect(solEurcBody.merchant_net_raw_amount).toBe("100000000");
+      expect(solEurcBody.transfer_legs).toBe(1);
+
+      // Rail B Direct Transfer lock on 100.00 EUR in EURC -> 100.0001 EURC (100000100 raw), native_fx_parity: true
+      const directEurcRes = await app.request(
+        `/v1/checkout/sessions/${eurSession.id}/lock-direct`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            chain: "base",
+            token_symbol: "EURC",
+          }),
+        },
+      );
+      expect(directEurcRes.status).toBe(200);
+      const directEurcBody = (await directEurcRes.json()) as {
+        native_fx_parity: boolean;
+        display_amount: string;
+        expected_raw_amount: string;
+      };
+      expect(directEurcBody.native_fx_parity).toBe(true);
+      expect(directEurcBody.display_amount).toBe("100.0001");
+      expect(directEurcBody.expected_raw_amount).toBe("100000100");
+
+      // 2. ERC-7683 Cross-Chain Intent Quote (optimism-usdc -> Base USDC), persistence, & confirm-fill settlement
+      const intentSession = await sdk.checkout.sessions.create({
+        amount_usd: "250.00",
+        description: "Cross-Chain ERC-7683 Enterprise Order",
+        success_url: "http://localhost:3000/ok",
+        cancel_url: "http://localhost:3000/cancel",
+      });
+
+      const intentQuoteRes = await app.request(
+        `/v1/checkout/sessions/${intentSession.id}/quote-router`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            chain: "base",
+            token_symbol: "USDC",
+            source_chain: "optimism-usdc",
+            payer_address: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          }),
+        },
+      );
+      expect(intentQuoteRes.status).toBe(200);
+      const intentQuoteBody = (await intentQuoteRes.json()) as {
+        native_fx_parity: boolean;
+        cross_chain_relay: {
+          enabled: boolean;
+          intent_id: string;
+          standard: string;
+          spoke_pool_address: string;
+          erc7683_order_hash: string;
+          target_router_calldata: string;
+          destination_output_raw: string;
+        } | null;
+      };
+      expect(intentQuoteBody.native_fx_parity).toBe(false);
+      expect(intentQuoteBody.cross_chain_relay).not.toBeNull();
+      const relay = intentQuoteBody.cross_chain_relay!;
+      expect(relay.enabled).toBe(true);
+      expect(relay.standard).toBe("ERC-7683");
+      expect(relay.intent_id.startsWith("zh_intent_")).toBe(true);
+      expect(/^0x[0-9a-fA-F]{64}$/.test(relay.erc7683_order_hash)).toBe(true);
+      expect(/^0x[0-9a-fA-F]{40}$/.test(relay.spoke_pool_address)).toBe(true);
+      expect(relay.target_router_calldata.startsWith("0x")).toBe(true);
+      expect(relay.target_router_calldata.length).toBeGreaterThan(200);
+
+      // Public checkout session intent lookup returns the persisted QUOTED intent
+      const pubIntentRes = await app.request(
+        `/v1/checkout/sessions/${intentSession.id}/intent`,
+      );
+      expect(pubIntentRes.status).toBe(200);
+      const pubIntentBody = (await pubIntentRes.json()) as {
+        intent: { id: string; status: string; erc7683_order_hash: string } | null;
+      };
+      expect(pubIntentBody.intent?.id).toBe(relay.intent_id);
+      expect(pubIntentBody.intent?.status).toBe("QUOTED");
+      expect(pubIntentBody.intent?.erc7683_order_hash).toBe(relay.erc7683_order_hash);
+
+      // Authenticated SDK intents.list() contains the QUOTED intent
+      const listBefore = await sdk.intents.list();
+      expect(listBefore.intents.some((i) => i.id === relay.intent_id && i.status === "QUOTED")).toBe(
+        true,
+      );
+
+      // Sanctioned solver_address MUST be rejected with 403
+      const sanctionedSolverRes = await app.request(
+        `/v1/intents/${relay.intent_id}/confirm-fill`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            fill_tx_hash: VERIFIED_INTENT_FILL_TX,
+            solver_address: "0x8589427373D6D84E98730D7795D8f6f8731FDA16",
+          }),
+        },
+      );
+      expect(sanctionedSolverRes.status).toBe(403);
+
+      // Unverified fill_tx_hash MUST be rejected with 400
+      const bogusFillRes = await app.request(`/v1/intents/${relay.intent_id}/confirm-fill`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          fill_tx_hash: `0x${"f6".repeat(32)}`,
+        }),
+      });
+      expect(bogusFillRes.status).toBe(400);
+
+      // Confirm fill with verified on-chain transfer -> promotes intent to FILLED and session to PAID!
+      const confirmed = await sdk.intents.confirmFill(relay.intent_id, {
+        origin_tx_hash: ORIGIN_OPTIMISM_TX,
+        fill_tx_hash: VERIFIED_INTENT_FILL_TX,
+        solver_address: "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+      });
+      expect(confirmed.status).toBe("FILLED");
+      expect(confirmed.session_status).toBe("PAID");
+      expect(confirmed.fill_tx_hash).toBe(VERIFIED_INTENT_FILL_TX);
+
+      const paidSession = await sdk.checkout.sessions.retrieve(intentSession.id);
+      expect(paidSession.status).toBe("PAID");
+
+      const listAfter = await sdk.intents.list();
+      expect(
+        listAfter.intents.some(
+          (i) =>
+            i.id === relay.intent_id &&
+            i.status === "FILLED" &&
+            i.fill_tx_hash === VERIFIED_INTENT_FILL_TX,
+        ),
+      ).toBe(true);
+
+      // Non-demo live merchant attempting sandbox_simulate: true MUST receive 403!
+      const liveRegRes = await app.request("/v1/merchants", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "treasury@eu-merchant.io",
+          name: "EU Non-Custodial GmbH",
+          evmWalletAddress: "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+          tosAccepted: true,
+          prohibitedUseAttested: true,
+        }),
+      });
+      expect(liveRegRes.status).toBe(201);
+      const liveMerchant = (await liveRegRes.json()) as {
+        credentials: { secret_key: string };
+      };
+      const liveSessRes = await app.request("/v1/checkout/sessions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${liveMerchant.credentials.secret_key}`,
+        },
+        body: JSON.stringify({
+          amount: "50.00",
+          currency: "EUR",
+          success_url: "https://eu-merchant.io/ok",
+          cancel_url: "https://eu-merchant.io/cancel",
+        }),
+      });
+      const liveSess = (await liveSessRes.json()) as { id: string };
+      const liveIntentQuoteRes = await app.request(
+        `/v1/checkout/sessions/${liveSess.id}/quote-router`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            chain: "base",
+            token_symbol: "EURC",
+            source_chain: "arbitrum-usdc",
+          }),
+        },
+      );
+      expect(liveIntentQuoteRes.status).toBe(200);
+      const liveIntentBody = (await liveIntentQuoteRes.json()) as {
+        native_fx_parity: boolean;
+        cross_chain_relay: { intent_id: string };
+      };
+      expect(liveIntentBody.native_fx_parity).toBe(true);
+
+      const liveSandboxAttempt = await app.request(
+        `/v1/intents/${liveIntentBody.cross_chain_relay.intent_id}/confirm-fill`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            fill_tx_hash: `0x${"aa".repeat(32)}`,
+            sandbox_simulate: true,
+          }),
+        },
+      );
+      expect(liveSandboxAttempt.status).toBe(403);
+    } finally {
+      await db.end();
+    }
+  }, 30_000);
+
+  it("enforces v5 AML Radar: zero-restart dynamic denylist, self-dealing wash-trade guard, velocity COMPLIANCE_HOLD + alert webhooks + review release, and SAR JSON export", async () => {
+    const db = createDbPool({ databaseUrl: "memory://" });
+    try {
+      await runMigrations(db);
+      await seedSupportedTokens(db);
+      await seedDemoMerchant(db);
+
+      const app = createApiApp(db, {
+        checkoutBaseUrl: "http://localhost:3001",
+        oracleReader: async () => false,
+      });
+
+      const sdk = new Zerohold(DEMO_MERCHANT_SECRET_KEY, {
+        apiBaseUrl: "http://local.api",
+        fetchImpl: ((input, init) => {
+          const u = new URL(typeof input === "string" ? input : input.toString());
+          return app.request(u.pathname + u.search, init);
+        }) as typeof fetch,
+      });
+
+      // 0. Health advertises DYNAMIC_AML_DENYLIST & ANTI_STRUCTURING_RADAR
+      const healthRes = await app.request("/health");
+      const healthJson = (await healthRes.json()) as { capabilities: string[] };
+      expect(healthJson.capabilities).toContain("DYNAMIC_AML_DENYLIST");
+      expect(healthJson.capabilities).toContain("ANTI_STRUCTURING_RADAR");
+
+      // 1. Zero-restart dynamic address blacklisting immediately blocks /quote-router & x402 (403),
+      //    and DELETE /v1/compliance/denylist/:id immediately restores access!
+      const DYNAMIC_SUSPECT = "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65";
+      const addedEntry = await sdk.compliance.denylist.add({
+        address: DYNAMIC_SUSPECT,
+        chain: "ANY",
+        category: "RANSOMWARE",
+        reason: "Zero-day exploit drainer cluster",
+      });
+      expect(addedEntry.id.startsWith("zh_dny_")).toBe(true);
+      expect(addedEntry.scope).toBe("MERCHANT");
+
+      const listDeny = await sdk.compliance.denylist.list();
+      expect(listDeny.entries.some((e) => e.id === addedEntry.id)).toBe(true);
+
+      const sess1 = await sdk.checkout.sessions.create({
+        amount_usd: "120.00",
+        description: "Dynamic Denylist Test",
+        success_url: "http://localhost:3000/ok",
+        cancel_url: "http://localhost:3000/cancel",
+      });
+
+      // Blocked on /quote-router (403, dynamic_denylist)
+      const blockedQuote = await app.request(
+        `/v1/checkout/sessions/${sess1.id}/quote-router`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            chain: "base",
+            token_symbol: "USDC",
+            payer_address: DYNAMIC_SUSPECT,
+          }),
+        },
+      );
+      expect(blockedQuote.status).toBe(403);
+      const blockedQuoteBody = (await blockedQuote.json()) as {
+        error: { code: string };
+      };
+      expect(blockedQuoteBody.error.code).toBe("dynamic_denylist");
+
+      // Blocked on x402 MCP endpoint (403) AND /v1/x402/verify (403)
+      const chalRes = await app.request("/v1/demo/mcp-ai-inference");
+      const chalBody = (await chalRes.json()) as {
+        error: { challenge: { nonce: string; priceMicroUsd: string } };
+      };
+      const blockedX402 = await app.request("/v1/demo/mcp-ai-inference", {
+        headers: buildAgent402RequestHeaders({
+          protocol: "x402-zerohold-v1",
+          nonce: chalBody.error.challenge.nonce,
+          chain: "base",
+          payerAddress: DYNAMIC_SUSPECT,
+          priceMicroUsd: chalBody.error.challenge.priceMicroUsd,
+          txHashOrSignature: `0x${"11".repeat(32)}`,
+          timestampUnix: Math.floor(Date.now() / 1000),
+        }),
+      });
+      expect(blockedX402.status).toBe(403);
+
+      const blockedX402Verify = await app.request("/v1/x402/verify", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${DEMO_MERCHANT_SECRET_KEY}`,
+          "x-zerohold-terms-accept": "v1",
+        },
+        body: JSON.stringify({
+          nonce: chalBody.error.challenge.nonce,
+          chain: "base",
+          payerAddress: DYNAMIC_SUSPECT,
+          requiredMicroUsd: "5000",
+          txHashOrSignature: `0x${"11".repeat(32)}`,
+          merchantWallet: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        }),
+      });
+      expect(blockedX402Verify.status).toBe(403);
+
+      // Remove dynamic denylist entry -> access is immediately restored without restart!
+      const delRes = await sdk.compliance.denylist.remove(addedEntry.id);
+      expect(delRes.ok).toBe(true);
+
+      const restoredQuote = await app.request(
+        `/v1/checkout/sessions/${sess1.id}/quote-router`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            chain: "base",
+            token_symbol: "USDC",
+            payer_address: DYNAMIC_SUSPECT,
+          }),
+        },
+      );
+      expect(restoredQuote.status).toBe(200);
+
+      const restoredX402 = await app.request("/v1/demo/mcp-ai-inference", {
+        headers: buildAgent402RequestHeaders({
+          protocol: "x402-zerohold-v1",
+          nonce: chalBody.error.challenge.nonce,
+          chain: "base",
+          payerAddress: DYNAMIC_SUSPECT,
+          priceMicroUsd: chalBody.error.challenge.priceMicroUsd,
+          txHashOrSignature: `0x${"12".repeat(32)}`,
+          timestampUnix: Math.floor(Date.now() / 1000),
+        }),
+      });
+      expect(restoredX402.status).toBe(200);
+
+      // 2. Self-dealing wash-trade guard blocks merchant's own bound treasury wallet from paying its own checkout session!
+      const OWN_MERCHANT_TREASURY = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+      const washCreateRes = await app.request("/v1/checkout/sessions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${DEMO_MERCHANT_SECRET_KEY}`,
+        },
+        body: JSON.stringify({
+          amount_usd: "200.00",
+          payer_address: OWN_MERCHANT_TREASURY,
+          success_url: "http://localhost:3000/ok",
+          cancel_url: "http://localhost:3000/cancel",
+        }),
+      });
+      expect(washCreateRes.status).toBe(403);
+      const washCreateBody = (await washCreateRes.json()) as {
+        error: { code: string };
+      };
+      expect(washCreateBody.error.code).toBe("self_dealing_wash_trade");
+
+      const sess2 = await sdk.checkout.sessions.create({
+        amount_usd: "200.00",
+        description: "Self-Dealing Quote Guard Test",
+        success_url: "http://localhost:3000/ok",
+        cancel_url: "http://localhost:3000/cancel",
+      });
+      const washQuoteRes = await app.request(
+        `/v1/checkout/sessions/${sess2.id}/quote-router`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            chain: "base",
+            token_symbol: "USDC",
+            payer_address: OWN_MERCHANT_TREASURY,
+          }),
+        },
+      );
+      expect(washQuoteRes.status).toBe(403);
+      const washQuoteBody = (await washQuoteRes.json()) as {
+        error: { code: string };
+      };
+      expect(washQuoteBody.error.code).toBe("self_dealing_wash_trade");
+
+      // 3. Anti-structuring / velocity policy: max_single_tx_usd = $500.00 + alert_webhooks_enabled = true
+      //    places a $600.00 passive Rail B transfer into COMPLIANCE_HOLD, emits checkout.session.compliance_hold
+      //    while suppressing checkout.session.completed, then releases via APPROVE_RELEASE -> PAID,
+      //    while confirming APPROVE_RELEASE on a sanctioned COMPLIANCE_QUARANTINED session is refused with 403!
+      const updatedPolicy = await sdk.compliance.updatePolicy({
+        max_single_tx_usd: "500.00",
+        alert_webhooks_enabled: true,
+      });
+      expect(updatedPolicy.max_single_tx_usd).toBe("500.00");
+      expect(updatedPolicy.alert_webhooks_enabled).toBe(true);
+
+      const holdSession = await sdk.checkout.sessions.create({
+        amount_usd: "600.00",
+        description: "High-Value Rail B Transfer Pending Review",
+        success_url: "http://localhost:3000/ok",
+        cancel_url: "http://localhost:3000/cancel",
+      });
+
+      const lockDirectRes = await app.request(
+        `/v1/checkout/sessions/${holdSession.id}/lock-direct`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chain: "base", token_symbol: "USDC" }),
+        },
+      );
+      expect(lockDirectRes.status).toBe(200);
+
+      const simHoldRes = await app.request("/v1/demo/simulate-onchain", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          session_id: holdSession.id,
+          scenario: "INSTANT_FINALIZE",
+          payer_address: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        }),
+      });
+      expect(simHoldRes.status).toBe(200);
+      const simHoldBody = (await simHoldRes.json()) as { status: string };
+      expect(simHoldBody.status).toBe("COMPLIANCE_HOLD");
+
+      const holdWebhooks = await db.query<{ event_type: string; status: string }>(
+        `SELECT event_type, status FROM webhook_events WHERE session_id = $1`,
+        [holdSession.id],
+      );
+      expect(holdWebhooks.rows.map((r) => r.event_type)).toEqual([
+        "checkout.session.compliance_hold",
+      ]);
+
+      // Verify risk-events endpoint surfaces both the risk events and the held session
+      const riskFeed = await sdk.compliance.listRiskEvents();
+      expect(
+        riskFeed.risk_events.some(
+          (e) =>
+            e.session_id === holdSession.id &&
+            e.rule_triggered === "SINGLE_TX_THRESHOLD" &&
+            e.action_taken === "COMPLIANCE_HOLD",
+        ),
+      ).toBe(true);
+      expect(
+        riskFeed.held_sessions.some(
+          (s) => s.id === holdSession.id && s.status === "COMPLIANCE_HOLD",
+        ),
+      ).toBe(true);
+
+      // Sanctioned passive transfer -> COMPLIANCE_QUARANTINED -> CANNOT be force-released (403)!
+      const sanctionedSess = await sdk.checkout.sessions.create({
+        amount_usd: "100.00",
+        description: "Sanctioned Rail B Transfer",
+        success_url: "http://localhost:3000/ok",
+        cancel_url: "http://localhost:3000/cancel",
+      });
+      await app.request(`/v1/checkout/sessions/${sanctionedSess.id}/lock-direct`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chain: "base", token_symbol: "USDC" }),
+      });
+      const simSanctioned = await app.request("/v1/demo/simulate-onchain", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          session_id: sanctionedSess.id,
+          scenario: "INSTANT_FINALIZE",
+          payer_address: "0x098b716b8aaf21512996dc57eb0615e2383e2f96",
+        }),
+      });
+      const simSanctionedBody = (await simSanctioned.json()) as { status: string };
+      expect(simSanctionedBody.status).toBe("COMPLIANCE_QUARANTINED");
+
+      const forbiddenRelease = await app.request(
+        `/v1/compliance/sessions/${sanctionedSess.id}/review`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${DEMO_MERCHANT_SECRET_KEY}`,
+          },
+          body: JSON.stringify({
+            action: "APPROVE_RELEASE",
+            note: "Attempt to bypass sanctions",
+          }),
+        },
+      );
+      expect(forbiddenRelease.status).toBe(403);
+      const forbiddenReleaseBody = (await forbiddenRelease.json()) as {
+        error: { code: string };
+      };
+      expect(forbiddenReleaseBody.error.code).toBe("cannot_release_sanctioned_quarantine");
+
+      // Approve & release the legitimate $600 COMPLIANCE_HOLD session -> transitions to PAID & dispatches checkout.session.completed!
+      const approved = await sdk.compliance.reviewHeldSession(holdSession.id, {
+        action: "APPROVE_RELEASE",
+        note: "Verified enterprise invoice KYB",
+      });
+      expect(approved.ok).toBe(true);
+      expect(approved.status).toBe("PAID");
+
+      const postReleaseWebhooks = await db.query<{ event_type: string }>(
+        `SELECT event_type FROM webhook_events WHERE session_id = $1 ORDER BY created_at ASC`,
+        [holdSession.id],
+      );
+      expect(postReleaseWebhooks.rows.map((r) => r.event_type)).toEqual([
+        "checkout.session.compliance_hold",
+        "checkout.session.completed",
+      ]);
+
+      // 4. GET /v1/compliance/sar-export.json returns structured v5 SAR report
+      const sarRes = await app.request("/v1/compliance/sar-export.json", {
+        headers: { authorization: `Bearer ${DEMO_MERCHANT_SECRET_KEY}` },
+      });
+      expect(sarRes.status).toBe(200);
+      expect(sarRes.headers.get("content-disposition")).toContain("zerohold-sar-audit-");
+      const sarJson = (await sarRes.json()) as {
+        schema: string;
+        generated_at: string;
+        merchant: { id: string };
+        policy: { max_single_tx_usd: string; alert_webhooks_enabled: boolean };
+        quarantined_and_held_sessions: Array<{ id: string; status: string }>;
+        risk_events: Array<{ rule_triggered: string }>;
+        active_denylist: unknown[];
+      };
+      expect(sarJson.schema).toBe("zerohold.aml.sar.v5");
+      expect(sarJson.merchant.id).toBe(DEMO_MERCHANT_ID);
+      expect(sarJson.policy.max_single_tx_usd).toBe("500.00");
+      expect(sarJson.policy.alert_webhooks_enabled).toBe(true);
+      expect(
+        sarJson.quarantined_and_held_sessions.some(
+          (s) => s.id === sanctionedSess.id && s.status === "COMPLIANCE_QUARANTINED",
+        ),
+      ).toBe(true);
+      expect(sarJson.risk_events.length).toBeGreaterThanOrEqual(4);
+      expect(Array.isArray(sarJson.active_denylist)).toBe(true);
     } finally {
       await db.end();
     }

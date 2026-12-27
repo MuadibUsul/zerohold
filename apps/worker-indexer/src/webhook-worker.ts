@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import dns from "node:dns/promises";
 import net from "node:net";
-import { decryptSecret, formatMicroUsd } from "@zerohold/core-ledger";
+import { decryptSecret, formatMicroUsd, formatPresentmentMinor } from "@zerohold/core-ledger";
 import type { DbClientLike, DbPoolLike } from "@zerohold/db";
 import { signZeroholdWebhook, type ZeroholdWebhookEvent } from "@zerohold/sdk";
 
@@ -179,12 +179,19 @@ export async function enqueueSessionWebhookEvent(
     metadata_json: Record<string, unknown>;
     webhook_enqueued: boolean;
     compliance_hold_reason: string | null;
+    presentment_currency: string | null;
+    presentment_amount_minor: string | null;
+    invoice_number: string | null;
+    payment_link_id: string | null;
     paid_at: string | null;
   }>(
     `SELECT id, merchant_id, client_reference_id, amount_usd_micro::text, locked_chain::text,
             locked_token, merchant_recipient_address, rail::text, expected_raw_amount::text,
             fee_raw_amount::text, paid_raw_amount::text, status::text, confirmations,
-            customer_email, description, metadata_json, webhook_enqueued, compliance_hold_reason, paid_at::text
+            customer_email, description, metadata_json, webhook_enqueued, compliance_hold_reason,
+            COALESCE(presentment_currency, 'USD') AS presentment_currency,
+            presentment_amount_minor::text, invoice_number, payment_link_id,
+            paid_at::text
      FROM checkout_sessions
      WHERE id = $1`,
     [input.sessionId],
@@ -219,6 +226,11 @@ export async function enqueueSessionWebhookEvent(
     [input.sessionId],
   );
 
+  const presCurrency = s.presentment_currency ?? "USD";
+  const presDisplay = s.presentment_amount_minor
+    ? formatPresentmentMinor(BigInt(s.presentment_amount_minor), presCurrency)
+    : `$${formatMicroUsd(BigInt(s.amount_usd_micro), 2)} USD`;
+
   const eventId = `zh_evt_live_${crypto.randomBytes(12).toString("hex")}`;
   const payload: ZeroholdWebhookEvent = {
     id: eventId,
@@ -232,7 +244,11 @@ export async function enqueueSessionWebhookEvent(
         object: "checkout.session",
         merchant_id: s.merchant_id,
         client_reference_id: s.client_reference_id,
+        invoice_number: s.invoice_number,
+        payment_link_id: s.payment_link_id,
         status: s.status,
+        presentment_currency: presCurrency,
+        presentment_display: presDisplay,
         amount_usd: formatMicroUsd(BigInt(s.amount_usd_micro), 2),
         amount_usd_micro: s.amount_usd_micro,
         chain: s.locked_chain,
@@ -302,13 +318,15 @@ export async function enqueueLowCreditWebhookEvent(
 export class WebhookDeliveryEngine {
   private readonly fetchFn: typeof fetch;
   private readonly hasCustomFetch: boolean;
+  private readonly workerId: string;
 
   constructor(
     private readonly db: DbPoolLike,
-    options?: { fetchImpl?: typeof fetch },
+    options?: { fetchImpl?: typeof fetch; workerId?: string },
   ) {
     this.fetchFn = options?.fetchImpl ?? fetch;
     this.hasCustomFetch = Boolean(options?.fetchImpl);
+    this.workerId = options?.workerId ?? `zh_whw_${crypto.randomBytes(4).toString("hex")}`;
   }
 
   async deliverSingleEvent(eventId: string): Promise<{
@@ -361,6 +379,7 @@ export class WebhookDeliveryEngine {
         resolveDns: !this.hasCustomFetch,
       });
 
+      const startDeliveryMs = performance.now();
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 8_000);
       const response = await this.fetchFn(ev.webhook_url, {
@@ -368,13 +387,14 @@ export class WebhookDeliveryEngine {
         redirect: "error", // HIGH-01: Never follow 30x redirects into internal metadata / RFC1918 targets
         headers: {
           "content-type": "application/json",
-          "user-agent": "Zerohold-Webhook/2.0 (+https://zeroholdpay.com/webhooks)",
+          "user-agent": "Zerohold-Webhook/3.0 (+https://zeroholdpay.com/webhooks)",
           "zerohold-signature": signatureHeader,
         },
         body: rawBody,
         signal: controller.signal,
       });
       clearTimeout(timer);
+      const latencyMs = Math.max(1, Math.round(performance.now() - startDeliveryMs));
 
       if (response.status >= 200 && response.status < 300) {
         await this.db.query(
@@ -384,9 +404,10 @@ export class WebhookDeliveryEngine {
                attempts = $2,
                last_http_status = $3,
                last_error = NULL,
+               delivery_latency_ms = $5::int,
                delivered_at = NOW()
            WHERE id = $4`,
-          [signatureHeader, attemptNum, response.status, eventId],
+          [signatureHeader, attemptNum, response.status, eventId, latencyMs],
         );
         return {
           delivered: true,
@@ -453,19 +474,47 @@ export class WebhookDeliveryEngine {
     return { delivered: false, status: "RETRYING", httpStatus, attempts: attemptNum };
   }
 
+  /**
+   * Concurrency-safe distributed webhook claiming using FOR UPDATE SKIP LOCKED.
+   * Prevents multi-instance worker clusters from double-delivering the same webhook event,
+   * while automatically reclaiming stale crashed leases older than 2 minutes.
+   */
   async processDueWebhooks(limit = 20): Promise<number> {
-    const due = await this.db.query<{ id: string }>(
-      `SELECT id
-       FROM webhook_events
-       WHERE status IN ('PENDING', 'RETRYING')
-         AND next_retry_at <= NOW()
-       ORDER BY next_retry_at ASC
-       LIMIT $1`,
-      [limit],
-    );
-    for (const row of due.rows) {
-      await this.deliverSingleEvent(row.id);
+    const client = await this.db.connect();
+    let claimedIds: string[] = [];
+    try {
+      await client.query("BEGIN");
+      const due = await client.query<{ id: string }>(
+        `WITH due AS (
+           SELECT id
+           FROM webhook_events
+           WHERE (status IN ('PENDING', 'RETRYING') AND next_retry_at <= NOW())
+              OR (status = 'PROCESSING' AND claimed_at <= NOW() - INTERVAL '2 minutes')
+           ORDER BY next_retry_at ASC
+           LIMIT $1
+           FOR UPDATE SKIP LOCKED
+         )
+         UPDATE webhook_events we
+         SET status = 'PROCESSING',
+             claimed_at = NOW(),
+             claimed_by = $2
+         FROM due
+         WHERE we.id = due.id
+         RETURNING we.id`,
+        [limit, this.workerId],
+      );
+      claimedIds = due.rows.map((r) => r.id);
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
     }
-    return due.rows.length;
+
+    for (const id of claimedIds) {
+      await this.deliverSingleEvent(id);
+    }
+    return claimedIds.length;
   }
 }

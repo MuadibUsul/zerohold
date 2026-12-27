@@ -5,7 +5,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Permit} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Permit.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
-import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
 interface ISanctionsList {
@@ -129,8 +129,11 @@ contract ZeroholdRouter is EIP712, ReentrancyGuard {
                 quote.deadline
             )
         );
-        address recovered = ECDSA.recover(_hashTypedDataV4(structHash), quoteSignature);
-        if (recovered != quoteSigner) revert InvalidQuoteSignature();
+        bytes32 digest = _hashTypedDataV4(structHash);
+        // Universal EOA + ERC-1271 Smart Account / HSM Threshold Multisig signature verification
+        if (!SignatureChecker.isValidSignatureNow(quoteSigner, digest, quoteSignature)) {
+            revert InvalidQuoteSignature();
+        }
 
         settledSessions[quote.sessionId] = true;
         uint256 merchantAmount = quote.totalAmount - quote.feeAmount;

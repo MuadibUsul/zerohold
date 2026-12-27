@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { decodeFunctionData, keccak256, toBytes } from "viem";
 import {
   createDbPool,
   DEMO_MERCHANT_ID,
@@ -27,6 +28,17 @@ import {
   topUpMerchantCreditTank,
   verifyRouterOrderQuote,
   verifyTotpCode,
+  resolvePresentmentQuote,
+  computeTokenSettlementAmounts,
+  buildCrossChainIntentQuote,
+  ZEROHOLD_ROUTER_PAY_ORDER_ABI,
+  buildCryptographicSettlementReceipt,
+  verifyCryptographicSettlementReceipt,
+  normalizeWatchAddress,
+  addDynamicDenylistEntry,
+  removeDynamicDenylistEntry,
+  checkDynamicDenylist,
+  evaluateAmlBehavioralRadar,
 } from "./index.js";
 
 describe("@zerohold/core-ledger financial, Geo-IP & compliance invariants", () => {
@@ -305,6 +317,412 @@ describe("@zerohold/core-ledger financial, Geo-IP & compliance invariants", () =
       expect(decryptSecret(encrypted)).toBe(secret);
       const code = computeTotpCode(secret, 1_700_000_000);
       expect(verifyTotpCode(secret, code, 1_700_000_015)).toBe(true);
+    } finally {
+      await db.end();
+    }
+  });
+
+  it("computes zero-float multi-currency quotes (EUR, GBP, zero-decimal JPY) and tamper-evident Cryptographic Settlement Receipts", () => {
+    const eurQuote = resolvePresentmentQuote({ amount: "100.00", currency: "EUR" });
+    expect(eurQuote.currency).toBe("EUR");
+    expect(eurQuote.presentmentAmountMinor).toBe(10_000n);
+    expect(eurQuote.presentmentFormatted).toBe("€100.00 EUR");
+    expect(eurQuote.amountUsdMicro).toBe(108_500_000n);
+    expect(eurQuote.amountUsdFormatted).toBe("108.50");
+
+    // Zero-decimal currency JPY
+    const jpyQuote = resolvePresentmentQuote({ amount: "15000", currency: "JPY" });
+    expect(jpyQuote.decimals).toBe(0);
+    expect(jpyQuote.presentmentAmountMinor).toBe(15_000n);
+    expect(jpyQuote.presentmentFormatted).toBe("¥15,000 JPY");
+    expect(jpyQuote.amountUsdMicro).toBe(100_500_000n);
+    expect(() => resolvePresentmentQuote({ amount: "15000.50", currency: "JPY" })).toThrow();
+
+    const receiptSecret = "zh_whsec_test_receipt_signing_key_v3";
+    const receipt = buildCryptographicSettlementReceipt(
+      {
+        sessionId: "zh_cs_live_eur_receipt_01",
+        invoiceNumber: "INV-2026-8841",
+        merchantId: "zh_mch_acme",
+        merchantName: "Acme Global AI",
+        merchantRecipientAddress: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        payerAddress: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        customerEmail: "cfo@enterprise.eu",
+        description: "Enterprise Annual Cluster",
+        chain: "base",
+        token: "USDC",
+        rail: "ROUTER_CONTRACT",
+        txHash: "0x" + "ab".repeat(32),
+        confirmations: 3,
+        requiredConfirmations: 3,
+        presentmentCurrency: eurQuote.currency,
+        presentmentDisplay: eurQuote.presentmentFormatted,
+        fxRateMicroUsd: eurQuote.fxRateMicroUsd.toString(),
+        settledUsd: eurQuote.amountUsdFormatted,
+        taxUsd: "0.00",
+        feeRoutingMode: "SAAS_DIRECT",
+        feeUsd: "0.0000",
+        netMerchantUsd: "108.5000",
+        settledTokenAmount: "108.50 USDC",
+        paidAt: "2026-12-27T10:00:00.000Z",
+      },
+      receiptSecret,
+    );
+
+    expect(receipt.id.startsWith("zh_rcpt_")).toBe(true);
+    expect(verifyCryptographicSettlementReceipt(receipt, receiptSecret)).toBe(true);
+    expect(verifyCryptographicSettlementReceipt(receipt, "wrong_secret")).toBe(false);
+
+    const tampered = {
+      ...receipt,
+      settlement: { ...receipt.settlement, gross_usd: "9999.00" },
+    };
+    expect(verifyCryptographicSettlementReceipt(tampered, receiptSecret)).toBe(false);
+  });
+
+  it("enforces 1:1 EUR -> EURC zero-FX native parity and builds real ERC-7683 ZeroholdRouter.payOrder calldata", async () => {
+    const eurQuote = resolvePresentmentQuote({ amount: "100.00", currency: "EUR" });
+    expect(eurQuote.presentmentAmountMinor).toBe(10_000n);
+    expect(eurQuote.amountUsdMicro).toBe(108_500_000n);
+
+    // 1. 100.00 EUR -> exact 100.000000 EURC (0% FX conversion spread)
+    const eurToEurc = computeTokenSettlementAmounts({
+      amountUsdMicro: eurQuote.amountUsdMicro,
+      presentmentCurrency: "EUR",
+      presentmentAmountMinor: eurQuote.presentmentAmountMinor,
+      tokenSymbol: "EURC",
+      tokenDecimals: 6,
+      feeBps: 0,
+    });
+    expect(eurToEurc.nativeParityApplied).toBe(true);
+    expect(eurToEurc.totalRaw).toBe(100_000_000n);
+    expect(eurToEurc.feeRaw).toBe(0n);
+    expect(eurToEurc.merchantNetRaw).toBe(100_000_000n);
+
+    // 2. Non-EUR ($108.50 USD) settling in EURC -> FX conversion applied (nativeParityApplied = false)
+    const usdToEurc = computeTokenSettlementAmounts({
+      amountUsdMicro: 108_500_000n,
+      presentmentCurrency: "USD",
+      presentmentAmountMinor: 10_850n,
+      tokenSymbol: "EURC",
+      tokenDecimals: 6,
+      feeBps: 40,
+    });
+    expect(usdToEurc.nativeParityApplied).toBe(false);
+    expect(usdToEurc.totalRaw).toBe(100_000_000n);
+    expect(usdToEurc.feeRaw).toBe(400_000n);
+    expect(usdToEurc.merchantNetRaw).toBe(99_600_000n);
+
+    // 3. EUR session settling in USDC -> uses locked USD settlement value (108.50 USDC)
+    const eurToUsdc = computeTokenSettlementAmounts({
+      amountUsdMicro: eurQuote.amountUsdMicro,
+      presentmentCurrency: "EUR",
+      presentmentAmountMinor: eurQuote.presentmentAmountMinor,
+      tokenSymbol: "USDC",
+      tokenDecimals: 6,
+      feeBps: 0,
+    });
+    expect(eurToUsdc.nativeParityApplied).toBe(false);
+    expect(eurToUsdc.totalRaw).toBe(108_500_000n);
+
+    // 4. ERC-7683 Cross-Chain Intent Quote (Optimism USDC -> Base USDC & Ethereum ETH -> Base EURC)
+    const pk = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+    const router = "0x8A791620dd6260079BF849Dc5567aDC3F2FdC318";
+    const merchant = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+    const baseUsdc = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+    const baseEurc = "0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42";
+
+    const signed = await signRouterOrderQuote({
+      signerPrivateKey: pk,
+      chainId: 8453,
+      routerAddress: router,
+      sessionId: "zh_cs_live_intent_01",
+      merchantAddress: merchant,
+      tokenAddress: baseUsdc,
+      totalRawAmount: 100_000_000n,
+      feeRawAmount: 0n,
+      deadlineUnix: 1_999_999_999n,
+    });
+
+    const intentQuote = buildCrossChainIntentQuote({
+      sessionId: "zh_cs_live_intent_01",
+      originChain: "optimism-usdc",
+      destinationChain: "base",
+      destinationChainId: 8453,
+      destinationTokenSymbol: "USDC",
+      destinationTokenAddress: baseUsdc,
+      destinationDecimals: 6,
+      routerAddress: router,
+      merchantAddress: merchant,
+      totalRawAmount: 100_000_000n,
+      feeRawAmount: 0n,
+      quoteDeadlineUnix: 1_999_999_999n,
+      quoteSignature: signed.signature,
+    });
+
+    expect(intentQuote.enabled).toBe(true);
+    expect(intentQuote.standard).toBe("ERC-7683");
+    expect(intentQuote.intent_id).toMatch(/^zh_intent_[0-9a-f]{16}$/);
+    expect(intentQuote.spoke_pool_address).toBe("0x6f26Bf09B1C792e3228e5467807a900A503c0281");
+    expect(intentQuote.origin_chain).toBe("optimism");
+    expect(intentQuote.origin_asset).toBe("USDC");
+    expect(intentQuote.origin_input_raw).toBe("100040000");
+    expect(intentQuote.destination_output_raw).toBe("100000000");
+    expect(intentQuote.bridge_slippage_bps).toBe(4);
+    expect(intentQuote.erc7683_order_hash).toMatch(/^0x[0-9a-f]{64}$/);
+
+    const payOrderSelector = keccak256(
+      toBytes("payOrder((bytes32,address,address,uint256,uint256,uint256),bytes)"),
+    ).slice(0, 10);
+    expect(intentQuote.target_router_calldata.startsWith(payOrderSelector)).toBe(true);
+
+    const decoded = decodeFunctionData({
+      abi: ZEROHOLD_ROUTER_PAY_ORDER_ABI,
+      data: intentQuote.target_router_calldata as `0x${string}`,
+    });
+    expect(decoded.functionName).toBe("payOrder");
+    expect(decoded.args[0].sessionId).toBe(computeSessionBytes32("zh_cs_live_intent_01"));
+    expect(decoded.args[0].totalAmount).toBe(100_000_000n);
+    expect(decoded.args[1]).toBe(signed.signature);
+
+    const ethIntent = buildCrossChainIntentQuote({
+      sessionId: "zh_cs_live_intent_eth_eurc",
+      originChain: "ethereum-eth",
+      destinationChain: "base",
+      destinationChainId: 8453,
+      destinationTokenSymbol: "EURC",
+      destinationTokenAddress: baseEurc,
+      destinationDecimals: 6,
+      routerAddress: router,
+      merchantAddress: merchant,
+      totalRawAmount: 100_000_000n,
+      feeRawAmount: 0n,
+      quoteDeadlineUnix: 1_999_999_999n,
+      quoteSignature: signed.signature,
+    });
+    expect(ethIntent.origin_chain).toBe("ethereum");
+    expect(ethIntent.origin_asset).toBe("ETH");
+    expect(ethIntent.bridge_slippage_bps).toBe(6);
+    expect(BigInt(ethIntent.origin_input_raw)).toBeGreaterThan(30_000_000_000_000_000n);
+    expect(ethIntent.spoke_pool_address).toBe("0x5c7BCd6E7De5423a257D81B442095A1a6ced35C5");
+  });
+
+  it("enforces v5 Radar AML: zero-restart dynamic denylist, self-dealing wash-trade block, and anti-structuring / single-tx / 24h velocity COMPLIANCE_HOLD", async () => {
+    const db = createDbPool({ databaseUrl: "memory://" });
+    try {
+      await runMigrations(db);
+      await seedSupportedTokens(db);
+      await seedDemoMerchant(db);
+
+      // Address normalization & 64-hex private key rejection
+      expect(normalizeWatchAddress("  0x70997970C51812dc3A010C7d01b50e0d17dc79C8 ")).toBe(
+        "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+      );
+      expect(normalizeWatchAddress("7dHbWXmci3dT8UFYWYZweBLXgycu7Y3iL6trKn1Y7ARj")).toBe(
+        "7dHbWXmci3dT8UFYWYZweBLXgycu7Y3iL6trKn1Y7ARj",
+      );
+      expect(() =>
+        normalizeWatchAddress(
+          "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+        ),
+      ).toThrow();
+      await expect(
+        addDynamicDenylistEntry(db, {
+          merchantId: DEMO_MERCHANT_ID,
+          address: "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+          reason: "Should reject private key",
+        }),
+      ).rejects.toThrow();
+
+      // (a) Zero-restart dynamic denylist: instant block & unblock without restart (EVM + Solana)
+      const badEvm = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
+      const added = await addDynamicDenylistEntry(db, {
+        merchantId: DEMO_MERCHANT_ID,
+        chain: "ANY",
+        address: badEvm,
+        reason: "Ransomware cluster hop",
+        category: "RANSOMWARE",
+        source: "CONSOLE_ADMIN",
+      });
+      expect(added.id.startsWith("zh_dny_")).toBe(true);
+      expect(added.addressNorm).toBe(badEvm.toLowerCase());
+
+      // Idempotent re-add on active conflict updates reason cleanly
+      const updatedDeny = await addDynamicDenylistEntry(db, {
+        merchantId: DEMO_MERCHANT_ID,
+        chain: "ANY",
+        address: badEvm,
+        reason: "Updated ransomware attribution",
+        category: "RANSOMWARE",
+      });
+      expect(updatedDeny.id).toBe(added.id);
+
+      const checkBlocked = await checkDynamicDenylist(db, {
+        address: badEvm.toUpperCase().replace("0X", "0x"),
+        chain: "base",
+        merchantId: DEMO_MERCHANT_ID,
+      });
+      expect(checkBlocked.blocked).toBe(true);
+      expect(checkBlocked.scope).toBe("MERCHANT");
+      expect(checkBlocked.category).toBe("RANSOMWARE");
+
+      const radarDenied = await evaluateAmlBehavioralRadar(db, {
+        merchantId: DEMO_MERCHANT_ID,
+        payerAddress: badEvm,
+        chain: "base",
+        orderAmountMicroUsd: 50_000_000n,
+      });
+      expect(radarDenied.allowed).toBe(false);
+      expect(radarDenied.action).toBe("BLOCK");
+      expect(radarDenied.ruleTriggered).toBe("DYNAMIC_DENYLIST");
+      expect(radarDenied.severity).toBe("CRITICAL");
+
+      const removed = await removeDynamicDenylistEntry(db, {
+        id: added.id,
+        merchantId: DEMO_MERCHANT_ID,
+      });
+      expect(removed).toBe(true);
+
+      const checkAfterRemove = await checkDynamicDenylist(db, {
+        address: badEvm,
+        chain: "base",
+        merchantId: DEMO_MERCHANT_ID,
+      });
+      expect(checkAfterRemove.blocked).toBe(false);
+
+      const radarUnblocked = await evaluateAmlBehavioralRadar(db, {
+        merchantId: DEMO_MERCHANT_ID,
+        payerAddress: badEvm,
+        chain: "base",
+        orderAmountMicroUsd: 50_000_000n,
+      });
+      expect(radarUnblocked.allowed).toBe(true);
+      expect(radarUnblocked.action).toBe("ALLOW");
+
+      // (b) SELF_DEALING_WASH_TRADE blocking DEMO_MERCHANT_ID's own bound treasury wallet
+      const selfDeal = await evaluateAmlBehavioralRadar(db, {
+        merchantId: DEMO_MERCHANT_ID,
+        payerAddress: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        chain: "base",
+        orderAmountMicroUsd: 100_000_000n,
+      });
+      expect(selfDeal.allowed).toBe(false);
+      expect(selfDeal.action).toBe("BLOCK");
+      expect(selfDeal.ruleTriggered).toBe("SELF_DEALING_WASH_TRADE");
+      expect(selfDeal.severity).toBe("HIGH");
+
+      const solSelfDeal = await evaluateAmlBehavioralRadar(db, {
+        merchantId: DEMO_MERCHANT_ID,
+        payerAddress: "7dHbWXmci3dT8UFYWYZweBLXgycu7Y3iL6trKn1Y7ARj",
+        chain: "solana",
+        orderAmountMicroUsd: 100_000_000n,
+      });
+      expect(solSelfDeal.allowed).toBe(false);
+      expect(solSelfDeal.ruleTriggered).toBe("SELF_DEALING_WASH_TRADE");
+
+      // (c) SINGLE_TX_THRESHOLD, ANTI_STRUCTURING_SMURFING & VELOCITY_24H_CAP -> COMPLIANCE_HOLD + aml_risk_events
+      await db.query(
+        `UPDATE merchants
+         SET aml_max_single_tx_micro_usd = 500000000,
+             aml_max_payer_24h_micro_usd = 900000000,
+             aml_max_structuring_tx_1h = 3
+         WHERE id = $1`,
+        [DEMO_MERCHANT_ID],
+      );
+
+      const cleanPayer = "0x90F79bf6EB2c4f870365E785982E1f101E93b906";
+
+      // Single-tx threshold ($600 > $500)
+      const singleTxHold = await evaluateAmlBehavioralRadar(db, {
+        merchantId: DEMO_MERCHANT_ID,
+        payerAddress: cleanPayer,
+        chain: "base",
+        orderAmountMicroUsd: 600_000_000n,
+      });
+      expect(singleTxHold.allowed).toBe(false);
+      expect(singleTxHold.action).toBe("COMPLIANCE_HOLD");
+      expect(singleTxHold.ruleTriggered).toBe("SINGLE_TX_THRESHOLD");
+      expect(singleTxHold.severity).toBe("MEDIUM");
+
+      // Seed 3 prior $200 on-chain payments within the past 1h for cleanPayer
+      for (let i = 1; i <= 3; i++) {
+        const sid = `zh_cs_live_smurf_${i}`;
+        await db.query(
+          `INSERT INTO checkout_sessions (
+             id, session_bytes32, merchant_id, amount_usd_micro, locked_chain, locked_token,
+             status, success_url, cancel_url, expires_at, grace_expires_at
+           ) VALUES ($1, $2, $3, 200000000, 'base', 'USDC', 'PAID',
+                     'https://a.co/ok', 'https://a.co/no',
+                     NOW() + INTERVAL '30 minutes', NOW() + INTERVAL '60 minutes')`,
+          [sid, computeSessionBytes32(sid), DEMO_MERCHANT_ID],
+        );
+        await db.query(
+          `INSERT INTO onchain_payments (
+             id, session_id, chain, tx_hash, log_index, block_number, block_hash,
+             payer_address, token_address, raw_amount, orphaned, detected_at
+           ) VALUES ($1, $2, 'base', $3, 0, 100, '0xblk', $4,
+                     '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', '200000000', FALSE, NOW())`,
+          [`zh_pay_smurf_${i}`, sid, `0xsmurf_tx_${i}`, cleanPayer],
+        );
+      }
+
+      // 4th payment in 1h hits ANTI_STRUCTURING_SMURFING (3 >= 3)
+      const smurfSid = "zh_cs_live_smurf_target";
+      await db.query(
+        `INSERT INTO checkout_sessions (
+           id, session_bytes32, merchant_id, amount_usd_micro, locked_chain, locked_token,
+           status, success_url, cancel_url, expires_at, grace_expires_at
+         ) VALUES ($1, $2, $3, 150000000, 'base', 'USDC', 'CONFIRMING',
+                   'https://a.co/ok', 'https://a.co/no',
+                   NOW() + INTERVAL '30 minutes', NOW() + INTERVAL '60 minutes')`,
+        [smurfSid, computeSessionBytes32(smurfSid), DEMO_MERCHANT_ID],
+      );
+
+      const smurfHold = await evaluateAmlBehavioralRadar(db, {
+        merchantId: DEMO_MERCHANT_ID,
+        sessionId: smurfSid,
+        payerAddress: cleanPayer,
+        chain: "base",
+        orderAmountMicroUsd: 150_000_000n,
+      });
+      expect(smurfHold.allowed).toBe(false);
+      expect(smurfHold.action).toBe("COMPLIANCE_HOLD");
+      expect(smurfHold.ruleTriggered).toBe("ANTI_STRUCTURING_SMURFING");
+      expect(smurfHold.severity).toBe("HIGH");
+      expect(smurfHold.metrics.payerTxCount1h).toBe(3);
+      expect(smurfHold.metrics.payerVolume24hMicroUsd).toBe("600000000");
+
+      // Raise 1h structuring limit to 10 so 24h velocity cap ($600 prior + $400 order > $900 cap) triggers VELOCITY_24H_CAP
+      await db.query(
+        `UPDATE merchants SET aml_max_structuring_tx_1h = 10 WHERE id = $1`,
+        [DEMO_MERCHANT_ID],
+      );
+      const velocityHold = await evaluateAmlBehavioralRadar(db, {
+        merchantId: DEMO_MERCHANT_ID,
+        sessionId: smurfSid,
+        payerAddress: cleanPayer,
+        chain: "base",
+        orderAmountMicroUsd: 400_000_000n,
+      });
+      expect(velocityHold.allowed).toBe(false);
+      expect(velocityHold.action).toBe("COMPLIANCE_HOLD");
+      expect(velocityHold.ruleTriggered).toBe("VELOCITY_24H_CAP");
+      expect(velocityHold.severity).toBe("HIGH");
+
+      // Verify immutable aml_risk_events audit trail rows
+      const eventsRes = await db.query<{
+        rule_triggered: string;
+        action_taken: string;
+      }>(
+        `SELECT rule_triggered, action_taken FROM aml_risk_events WHERE merchant_id = $1 ORDER BY created_at ASC`,
+        [DEMO_MERCHANT_ID],
+      );
+      const rulesRecorded = eventsRes.rows.map((r) => r.rule_triggered);
+      expect(rulesRecorded).toContain("DYNAMIC_DENYLIST");
+      expect(rulesRecorded).toContain("SELF_DEALING_WASH_TRADE");
+      expect(rulesRecorded).toContain("SINGLE_TX_THRESHOLD");
+      expect(rulesRecorded).toContain("ANTI_STRUCTURING_SMURFING");
+      expect(rulesRecorded).toContain("VELOCITY_24H_CAP");
     } finally {
       await db.end();
     }

@@ -1,5 +1,5 @@
-// Prisma Schema mirroring packages/db/migrations/001..007
-// Note: Partial unique index idx_unique_direct_transfer_fingerprint is enforced via native SQL migration.
+// Prisma Schema mirroring packages/db/migrations/001..010
+// Note: Partial unique indexes idx_unique_direct_transfer_fingerprint and idx_unique_denylist_scope_addr are enforced via native SQL migrations.
 
 generator client {
   provider = "prisma-client-js"
@@ -63,10 +63,23 @@ model Merchant {
   tosAcceptedAt          DateTime? @map("tos_accepted_at") @db.Timestamptz(6)
   tosVersion             String?   @map("tos_version")
   tosIpHash              String?   @map("tos_ip_hash")
-  createdAt              DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  planTier                String    @default("STARTER") @map("plan_tier")
+  defaultCurrency         String    @default("USD") @map("default_currency")
+  amlMaxSingleTxMicroUsd  BigInt    @default(50000000000) @map("aml_max_single_tx_micro_usd")
+  amlMaxPayer24hMicroUsd  BigInt    @default(100000000000) @map("aml_max_payer_24h_micro_usd")
+  amlMaxStructuringTx1h   Int       @default(8) @map("aml_max_structuring_tx_1h")
+  amlBlockSelfDealing     Boolean   @default(true) @map("aml_block_self_dealing")
+  amlAlertWebhooksEnabled Boolean   @default(false) @map("aml_alert_webhooks_enabled")
+  createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  wallets          MerchantWallet[]
-  checkoutSessions CheckoutSession[]
+  wallets                   MerchantWallet[]
+  checkoutSessions          CheckoutSession[]
+  paymentLinks              PaymentLink[]
+  idempotencyRecords        IdempotencyRecord[]
+  x402AgentSessions         X402AgentSession[]
+  intentSettlements         IntentSettlement[]
+  complianceDenylistEntries ComplianceDenylist[]
+  amlRiskEvents             AmlRiskEvent[]
 
   @@map("merchants")
 }
@@ -121,12 +134,21 @@ model CheckoutSession {
   expiresAt                DateTime      @map("expires_at") @db.Timestamptz(6)
   graceExpiresAt           DateTime      @map("grace_expires_at") @db.Timestamptz(6)
   complianceHoldReason     String?       @map("compliance_hold_reason")
+  presentmentCurrency      String        @default("USD") @map("presentment_currency")
+  presentmentAmountMinor   BigInt?       @map("presentment_amount_minor")
+  fxRateMicroUsd           BigInt        @default(1000000) @map("fx_rate_micro_usd")
+  taxAmountMicroUsd        BigInt        @default(0) @map("tax_amount_micro_usd")
+  invoiceNumber            String?       @map("invoice_number")
+  paymentLinkId            String?       @map("payment_link_id")
   paidAt                   DateTime?     @map("paid_at") @db.Timestamptz(6)
   createdAt                DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  merchant Merchant         @relation(fields: [merchantId], references: [id])
-  payments OnchainPayment[]
+  merchant          Merchant           @relation(fields: [merchantId], references: [id])
+  payments          OnchainPayment[]
+  intentSettlements IntentSettlement[]
+  amlRiskEvents     AmlRiskEvent[]
 
+  @@index([merchantId, status, createdAt])
   @@map("checkout_sessions")
 }
 
@@ -182,4 +204,134 @@ model ComplianceScreening {
   @@index([merchantId, createdAt])
   @@index([sessionId])
   @@map("compliance_screenings")
+}
+
+model IdempotencyRecord {
+  merchantId       String   @map("merchant_id")
+  idempotencyKey   String   @map("idempotency_key")
+  method           String
+  path             String
+  requestSha256    String   @map("request_sha256")
+  responseStatus   Int      @map("response_status")
+  responseBodyJson Json     @map("response_body_json")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  expiresAt        DateTime @map("expires_at") @db.Timestamptz(6)
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  @@id([merchantId, idempotencyKey])
+  @@index([expiresAt])
+  @@map("idempotency_records")
+}
+
+model PaymentLink {
+  id                     String   @id
+  merchantId             String   @map("merchant_id")
+  title                  String
+  description            String?
+  presentmentCurrency    String   @default("USD") @map("presentment_currency")
+  presentmentAmountMinor BigInt   @map("presentment_amount_minor")
+  amountUsdMicro         BigInt   @map("amount_usd_micro")
+  fxRateMicroUsd         BigInt   @map("fx_rate_micro_usd")
+  successUrl             String   @map("success_url")
+  cancelUrl              String   @map("cancel_url")
+  active                 Boolean  @default(true)
+  totalSessionsCreated   Int      @default(0) @map("total_sessions_created")
+  createdAt              DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  @@index([merchantId, createdAt])
+  @@map("payment_links")
+}
+
+model X402AgentSession {
+  id                String   @id
+  merchantId        String   @map("merchant_id")
+  tokenSha256       String   @unique @map("token_sha256")
+  payerAddress      String   @map("payer_address")
+  chain             ChainId
+  fundingTxHash     String   @unique @map("funding_tx_hash")
+  initialMicroUsd   BigInt   @map("initial_micro_usd")
+  remainingMicroUsd BigInt   @map("remaining_micro_usd")
+  callsCount        Int      @default(0) @map("calls_count")
+  status            String   @default("ACTIVE")
+  expiresAt         DateTime @map("expires_at") @db.Timestamptz(6)
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  @@index([merchantId, createdAt])
+  @@map("x402_agent_sessions")
+}
+
+model IntentSettlement {
+  id                   String    @id
+  sessionId            String    @map("session_id")
+  merchantId           String    @map("merchant_id")
+  originChain          String    @map("origin_chain")
+  originToken          String    @map("origin_token")
+  originInputRaw       Decimal   @map("origin_input_raw") @db.Decimal(78, 0)
+  destinationChain     ChainId   @map("destination_chain")
+  destinationToken     String    @map("destination_token")
+  expectedOutputRaw    Decimal   @map("expected_output_raw") @db.Decimal(78, 0)
+  spokePoolAddress     String    @map("spoke_pool_address")
+  erc7683OrderHash     String    @unique @map("erc7683_order_hash")
+  targetRouterCalldata String    @map("target_router_calldata")
+  solverProvider       String    @map("solver_provider")
+  status               String    @default("QUOTED")
+  originTxHash         String?   @map("origin_tx_hash")
+  fillTxHash           String?   @map("fill_tx_hash")
+  fillDeadline         DateTime  @map("fill_deadline") @db.Timestamptz(6)
+  filledAt             DateTime? @map("filled_at") @db.Timestamptz(6)
+  createdAt            DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  session  CheckoutSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  merchant Merchant        @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  @@index([merchantId, createdAt])
+  @@index([sessionId])
+  @@map("intent_settlements")
+}
+
+model ComplianceDenylist {
+  id             String    @id
+  merchantId     String?   @map("merchant_id")
+  chain          String    @default("ANY")
+  addressNorm    String    @map("address_norm")
+  addressDisplay String    @map("address_display")
+  reason         String
+  category       String    @default("MANUAL_AML_BLOCK")
+  source         String    @default("CONSOLE_ADMIN")
+  active         Boolean   @default(true)
+  expiresAt      DateTime? @map("expires_at") @db.Timestamptz(6)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  merchant Merchant? @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  @@index([addressNorm, active], map: "idx_denylist_lookup")
+  @@map("compliance_denylist")
+}
+
+model AmlRiskEvent {
+  id             String    @id
+  merchantId     String    @map("merchant_id")
+  sessionId      String?   @map("session_id")
+  chain          String?
+  payerAddress   String    @map("payer_address")
+  ruleTriggered  String    @map("rule_triggered")
+  severity       String    @default("HIGH")
+  actionTaken    String    @map("action_taken")
+  amountUsdMicro BigInt    @default(0) @map("amount_usd_micro")
+  detail         String
+  resolved       Boolean   @default(false)
+  resolutionNote String?   @map("resolution_note")
+  resolvedAt     DateTime? @map("resolved_at") @db.Timestamptz(6)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  merchant Merchant         @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  session  CheckoutSession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+
+  @@index([merchantId, createdAt(sort: Desc)], map: "idx_aml_risk_events_merchant")
+  @@map("aml_risk_events")
 }

@@ -10,7 +10,7 @@ import { API_URL, apiFetch } from "@/lib/api";
 const NAV_ITEMS = [
   { href: "/dashboard", index: "01", label: "Overview & Quick Link", badge: null },
   { href: "/dashboard/payments", index: "02", label: "Payments & CSV", badge: null },
-  { href: "/dashboard/wallets", index: "03", label: "Wallets & 2FA", badge: "2FA" },
+  { href: "/dashboard/wallets", index: "03", label: "Wallets & AML Radar", badge: "AML" },
   { href: "/dashboard/developers", index: "04", label: "API Keys & Webhooks", badge: null },
   { href: "/dashboard/credits", index: "05", label: "Fee Mode", badge: "0 bps" },
   { href: "/dashboard/x402", index: "06", label: "Mandates & x402", badge: "402" },
@@ -368,7 +368,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         <header className="bg-white/80 backdrop-blur-2xl border-b border-zh-border px-6 lg:px-10 py-3.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 text-xs text-zh-slate">
             <span className="h-2 w-2 rounded-full bg-zh-emerald" />
-            <span>Direct-to-Wallet Routing Online · 0 bps Default Fee · OFAC/KYT Active</span>
+            <span>Direct-to-Wallet Routing Online · 0 bps Default Fee · OFAC/KYT &amp; AML Radar Active</span>
           </div>
 
           <div className="flex items-center gap-2.5">

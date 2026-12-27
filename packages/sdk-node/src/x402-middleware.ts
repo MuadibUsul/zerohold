@@ -22,8 +22,17 @@ export interface Zerohold402Options {
   /** Zerohold merchant API key (zh_mk_...) + gateway URL for remote settlement verification */
   apiKey?: string;
   apiBaseUrl?: string;
-  /** Custom cryptographic receipt verifier callback (one of verifyReceipt or apiKey+apiBaseUrl is REQUIRED) */
+  /** Custom cryptographic receipt verifier callback (one of verifyReceipt, verifySessionPass, or apiKey+apiBaseUrl is REQUIRED) */
   verifyReceipt?: (receipt: Agent402PaymentPayload) => Promise<boolean> | boolean;
+  /**
+   * Optional sub-2ms pre-funded Agent Session Pass verifier (`X-Zerohold-402-Session: zh_x402_pass_...`).
+   * Allows 1 on-chain USDC settlement to power thousands of zero-gas, sub-millisecond MCP/API tool calls.
+   */
+  verifySessionPass?: (input: {
+    sessionToken: string;
+    requiredMicroUsd: bigint;
+    resourcePath: string;
+  }) => Promise<{ allowed: boolean; payerAddress?: string; remainingMicroUsd?: string; reason?: string }>;
   /**
    * Optional pre-proof compliance screener invoked BEFORE validating payment proofs or unlocking resources.
    * Returning `{ allowed: false }` immediately yields `403 Forbidden`.
@@ -53,6 +62,8 @@ export interface Zerohold402Challenge {
   resource: string;
   termsUrl: string;
   requiredTermsHeader: "X-Zerohold-Terms-Accept: v1";
+  supportsSessionPass?: boolean;
+  sessionPassHeader?: "X-Zerohold-402-Session";
   expiresAtUnix: number;
 }
 
@@ -79,6 +90,19 @@ export function buildAgent402RequestHeaders(
 ): Record<string, string> {
   return {
     "x-zerohold-402-payment": encodeAgent402PaymentHeader(payload),
+    "x-zerohold-terms-accept": options?.termsVersion ?? "v1",
+  };
+}
+
+/**
+ * Client helper constructing sub-2ms zero-gas x402 Session Pass headers (`X-Zerohold-402-Session`).
+ */
+export function buildAgent402SessionHeaders(
+  sessionPassToken: string,
+  options?: { termsVersion?: string },
+): Record<string, string> {
+  return {
+    "x-zerohold-402-session": sessionPassToken.trim(),
     "x-zerohold-terms-accept": options?.termsVersion ?? "v1",
   };
 }
@@ -165,9 +189,9 @@ export function withZerohold402(options: Zerohold402Options) {
   if (priceMicroUsd <= 0n) {
     throw new Error("withZerohold402: priceUsd must be >= 0.000001");
   }
-  if (!options.verifyReceipt && !(options.apiBaseUrl && options.apiKey)) {
+  if (!options.verifyReceipt && !options.verifySessionPass && !(options.apiBaseUrl && options.apiKey)) {
     throw new Error(
-      "withZerohold402: Fail-closed — you must configure either verifyReceipt or apiKey + apiBaseUrl to verify on-chain settlement.",
+      "withZerohold402: Fail-closed — you must configure either verifyReceipt, verifySessionPass, or apiKey + apiBaseUrl to verify on-chain settlement.",
     );
   }
   if (!options.merchantWallet && process.env.NODE_ENV === "production") {
@@ -246,7 +270,128 @@ export function withZerohold402(options: Zerohold402Options) {
       }
 
       const paymentHeader = req.headers.get("x-zerohold-402-payment");
+      const sessionPassHeader = req.headers.get("x-zerohold-402-session")?.trim();
       const url = new URL(req.url, "http://localhost");
+
+      // Fast Path: Sub-2ms Pre-Funded Non-Custodial Agent Session Pass (zh_x402_pass_...)
+      if (sessionPassHeader && !paymentHeader) {
+        if (requireTermsHeader) {
+          const termsHeader = req.headers.get("x-zerohold-terms-accept")?.trim();
+          if (termsHeader !== "v1") {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  code: "terms_acceptance_required",
+                  message: `Missing or unsupported X-Zerohold-Terms-Accept header (expected "v1"; see ${termsUrl}).`,
+                },
+              }),
+              {
+                status: 403,
+                headers: {
+                  "content-type": "application/json",
+                  link: `<${termsUrl}>; rel="terms-of-service"`,
+                },
+              },
+            );
+          }
+        }
+
+        let resolvedPayer = "session_pass_agent";
+        let remainingMicro = "0";
+        if (options.verifySessionPass) {
+          const passCheck = await options.verifySessionPass({
+            sessionToken: sessionPassHeader,
+            requiredMicroUsd: priceMicroUsd,
+            resourcePath: url.pathname,
+          });
+          if (!passCheck.allowed) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  code: "invalid_or_depleted_402_session",
+                  message: passCheck.reason ?? "Agent 402 session pass rejected or budget depleted.",
+                },
+              }),
+              { status: 402, headers: { "content-type": "application/json" } },
+            );
+          }
+          resolvedPayer = passCheck.payerAddress ?? resolvedPayer;
+          remainingMicro = passCheck.remainingMicroUsd ?? remainingMicro;
+        } else if (options.apiBaseUrl && options.apiKey) {
+          const chargeRes = await fetch(
+            `${options.apiBaseUrl.replace(/\/$/, "")}/v1/x402/sessions/charge`,
+            {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                authorization: `Bearer ${options.apiKey}`,
+                "x-zerohold-terms-accept": "v1",
+              },
+              body: JSON.stringify({
+                sessionToken: sessionPassHeader,
+                requiredMicroUsd: priceMicroUsd.toString(),
+                resourcePath: url.pathname,
+              }),
+            },
+          );
+          if (chargeRes.status === 403 || chargeRes.status === 451) {
+            return new Response(await chargeRes.text(), {
+              status: chargeRes.status,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (!chargeRes.ok) {
+            return new Response(await chargeRes.text(), {
+              status: 402,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          const chargeJson = (await chargeRes.json()) as {
+            payer_address?: string;
+            remaining_micro_usd?: string;
+          };
+          resolvedPayer = chargeJson.payer_address ?? resolvedPayer;
+          remainingMicro = chargeJson.remaining_micro_usd ?? remainingMicro;
+        } else {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "session_pass_verifier_unconfigured",
+                message: "Session pass verification is not configured on this endpoint.",
+              },
+            }),
+            { status: 402, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        if (options.screenPayer && resolvedPayer !== "session_pass_agent") {
+          const screenRes = await options.screenPayer(resolvedPayer, chain);
+          if (!screenRes.allowed) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  code: "compliance_rejected_payer",
+                  message: screenRes.reason ?? "Payer wallet rejected by compliance screening.",
+                },
+              }),
+              { status: 403, headers: { "content-type": "application/json" } },
+            );
+          }
+        }
+
+        const syntheticPayload: Agent402PaymentPayload = {
+          protocol: "x402-zerohold-v1",
+          nonce: `sess_${crypto.randomBytes(8).toString("hex")}`,
+          chain,
+          payerAddress: resolvedPayer,
+          priceMicroUsd: priceMicroUsd.toString(),
+          txHashOrSignature: "session_pass_metered",
+          timestampUnix: Math.floor(Date.now() / 1000),
+        };
+        const response = await handler(req, syntheticPayload);
+        response.headers.set("x-zerohold-402-remaining-micro-usd", remainingMicro);
+        return response;
+      }
 
       if (!paymentHeader) {
         pruneExpiredChallenges();
@@ -272,6 +417,8 @@ export function withZerohold402(options: Zerohold402Options) {
           resource: url.pathname,
           termsUrl,
           requiredTermsHeader: "X-Zerohold-Terms-Accept: v1",
+          supportsSessionPass: Boolean(options.verifySessionPass || (options.apiBaseUrl && options.apiKey)),
+          sessionPassHeader: "X-Zerohold-402-Session",
           expiresAtUnix,
         };
 

@@ -1,10 +1,18 @@
-name: zerohold-prod
+# ==============================================================================
+# Zerohold Production Compose Topology — PREBUILT LOCAL IMAGE ONLY (4 GB VPS)
+#
+# CRITICAL DEPLOYMENT INVARIANT:
+# - The production VPS has ~4 GB RAM shared across multiple live workloads.
+# - NEVER execute remote image compilation, npm/pnpm install, or Next.js builds
+#   on the production VPS.
+# - All `zerohold-monorepo:prod` services below enforce `pull_policy: never` and
+#   intentionally omit any build definition so `docker compose up -d` can NEVER
+#   trigger an accidental remote image build or unauthenticated registry pull.
+# - Build `linux/amd64` locally with `docker/build-local-amd64.ps1`, upload the
+#   tarball + `.sha256`, and activate on the VPS via `docker/deploy-vps-load.sh`.
+# ==============================================================================
 
-x-frontend-build-args: &frontend-build-args
-  NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-https://zeroholdpay.com}
-  NEXT_PUBLIC_DASHBOARD_URL: ${NEXT_PUBLIC_DASHBOARD_URL:-https://zeroholdpay.com}
-  NEXT_PUBLIC_CHECKOUT_URL: ${NEXT_PUBLIC_CHECKOUT_URL:-https://checkout.zeroholdpay.com}
-  NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-https://api.zeroholdpay.com}
+name: zerohold-prod
 
 services:
   postgres:
@@ -61,13 +69,10 @@ services:
       - zerohold_internal
 
   api-gateway:
+    # Local linux/amd64 Image Only: preloaded on VPS via `docker load` (never built remotely)
     image: zerohold-monorepo:prod
+    pull_policy: never
     container_name: zerohold-api
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-      args:
-        <<: *frontend-build-args
     restart: unless-stopped
     mem_limit: 384m
     command: ["pnpm", "--filter", "@zerohold/api-gateway", "start"]
@@ -110,7 +115,9 @@ services:
         condition: service_started
 
   worker-indexer:
+    # Local linux/amd64 Image Only: preloaded on VPS via `docker load` (never built remotely)
     image: zerohold-monorepo:prod
+    pull_policy: never
     container_name: zerohold-worker
     restart: unless-stopped
     mem_limit: 256m
@@ -148,7 +155,9 @@ services:
         condition: service_started
 
   web-dashboard:
+    # Local linux/amd64 Image Only: preloaded on VPS via `docker load` (never built remotely)
     image: zerohold-monorepo:prod
+    pull_policy: never
     container_name: zerohold-web
     restart: unless-stopped
     mem_limit: 384m
@@ -172,7 +181,9 @@ services:
       - api-gateway
 
   checkout-hosted:
+    # Local linux/amd64 Image Only: preloaded on VPS via `docker load` (never built remotely)
     image: zerohold-monorepo:prod
+    pull_policy: never
     container_name: zerohold-checkout
     restart: unless-stopped
     mem_limit: 384m

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { base } from "viem/chains";
 import type { Address, Hex } from "viem";
 import {
+  addDynamicDenylistEntry,
   computeSessionBytes32,
   lockDirectTransferFingerprint,
 } from "@zerohold/core-ledger";
@@ -322,6 +323,159 @@ describe("@zerohold/worker-indexer Reorg state machine, fake-token immunity, COM
         [sid],
       );
       expect(screenings.rows[0]?.decision).toBe("QUARANTINED_SANCTIONED");
+
+      const riskEvents = await db.query<{ rule_triggered: string; action_taken: string }>(
+        `SELECT rule_triggered, action_taken FROM aml_risk_events WHERE session_id = $1`,
+        [sid],
+      );
+      expect(riskEvents.rows[0]?.rule_triggered).toBe("SANCTIONS_QUARANTINE");
+      expect(riskEvents.rows[0]?.action_taken).toBe("COMPLIANCE_QUARANTINED");
+    } finally {
+      await db.end();
+    }
+  });
+
+  it("enforces v5 AML Radar in EvmChainIndexer: dynamic denylist quarantine, velocity COMPLIANCE_HOLD, and opt-in alert webhooks", async () => {
+    const db = createDbPool({ databaseUrl: "memory://" });
+    try {
+      await runMigrations(db);
+      await seedSupportedTokens(db);
+      await seedDemoMerchant(db);
+
+      // Enable opt-in AML alert webhooks and set single-tx hold threshold to $500.00
+      await db.query(
+        `UPDATE merchants
+         SET aml_alert_webhooks_enabled = TRUE,
+             aml_max_single_tx_micro_usd = 500000000
+         WHERE id = $1`,
+        [DEMO_MERCHANT_ID],
+      );
+
+      const BLACKLISTED_PAYER: Address = "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc";
+      await addDynamicDenylistEntry(db, {
+        merchantId: DEMO_MERCHANT_ID,
+        chain: "base",
+        address: BLACKLISTED_PAYER,
+        category: "RANSOMWARE",
+        reason: "Flagged darknet cluster",
+      });
+
+      const sidQuarantine = "zh_cs_live_radar_denylist_01";
+      const sidHold = "zh_cs_live_radar_hold_01";
+      for (const [sid, micro] of [
+        [sidQuarantine, 100_000_000n],
+        [sidHold, 600_000_000n],
+      ] as const) {
+        await db.query(
+          `INSERT INTO checkout_sessions (
+             id, session_bytes32, merchant_id, client_reference_id, amount_usd_micro,
+             status, required_confirmations, success_url, cancel_url, expires_at, grace_expires_at
+           ) VALUES ($1, $2, $3, $1, $4::bigint, 'OPEN', 3,
+                     'https://acme.example/ok', 'https://acme.example/cancel',
+                     NOW() + INTERVAL '30 minutes', NOW() + INTERVAL '60 minutes')`,
+          [sid, computeSessionBytes32(sid), DEMO_MERCHANT_ID, micro.toString()],
+        );
+      }
+
+      let expectedQuarantineRaw = 0n;
+      let expectedHoldRaw = 0n;
+      const client = await db.connect();
+      try {
+        await client.query("BEGIN");
+        const l1 = await lockDirectTransferFingerprint(client, {
+          sessionId: sidQuarantine,
+          chain: "base",
+          tokenSymbol: "USDC",
+          merchantAddress: MERCHANT_WALLET,
+          baseAmountMicroUsd: 100_000_000n,
+          tokenDecimals: 6,
+          feeBps: 0,
+          requiredConfirmations: 3,
+        });
+        expectedQuarantineRaw = l1.expectedRawAmount;
+        const l2 = await lockDirectTransferFingerprint(client, {
+          sessionId: sidHold,
+          chain: "base",
+          tokenSymbol: "USDC",
+          merchantAddress: MERCHANT_WALLET,
+          baseAmountMicroUsd: 600_000_000n,
+          tokenDecimals: 6,
+          feeBps: 0,
+          requiredConfirmations: 3,
+        });
+        expectedHoldRaw = l2.expectedRawAmount;
+        await client.query("COMMIT");
+      } finally {
+        client.release();
+      }
+
+      const blocks = new Map<bigint, EvmBlockSummary>();
+      for (let b = 3000n; b <= 3005n; b++) {
+        blocks.set(b, {
+          number: b,
+          hash: `0x${b.toString(16).padStart(64, "0")}` as Hex,
+          parentHash: `0x${(b - 1n).toString(16).padStart(64, "0")}` as Hex,
+        });
+      }
+
+      let headNumber = 3000n;
+      let transferLogs: Erc20TransferLog[] = [];
+      const indexer = new EvmChainIndexer(
+        db,
+        "base",
+        base,
+        ["http://mock-rpc-1"],
+        ROUTER_ADDR,
+        3n,
+        {
+          getBlockNumber: async () => headNumber,
+          getBlock: async ({ blockNumber }) => blocks.get(blockNumber)!,
+          getRouterLogs: async () => [],
+          getTransferLogs: async () => transferLogs,
+        },
+        { oracleReader: async () => false },
+      );
+
+      await indexer.tick();
+
+      headNumber = 3004n;
+      transferLogs = [
+        {
+          address: OFFICIAL_BASE_USDC,
+          transactionHash: ("0x" + "d101".repeat(16)) as Hex,
+          blockNumber: 3001n,
+          blockHash: blocks.get(3001n)!.hash,
+          logIndex: 0,
+          args: { from: BLACKLISTED_PAYER, to: MERCHANT_WALLET, value: expectedQuarantineRaw },
+        },
+        {
+          address: OFFICIAL_BASE_USDC,
+          transactionHash: ("0x" + "d202".repeat(16)) as Hex,
+          blockNumber: 3001n,
+          blockHash: blocks.get(3001n)!.hash,
+          logIndex: 1,
+          args: { from: BUYER_WALLET, to: MERCHANT_WALLET, value: expectedHoldRaw },
+        },
+      ];
+
+      const tickRes = await indexer.tick();
+      expect(tickRes.settledSessionIds).toEqual([]);
+
+      const statuses = await db.query<{ id: string; status: string }>(
+        `SELECT id, status::text FROM checkout_sessions WHERE id = ANY($1::text[])`,
+        [[sidQuarantine, sidHold]],
+      );
+      const mapStatus = new Map(statuses.rows.map((r) => [r.id, r.status]));
+      expect(mapStatus.get(sidQuarantine)).toBe("COMPLIANCE_QUARANTINED");
+      expect(mapStatus.get(sidHold)).toBe("COMPLIANCE_HOLD");
+
+      const webhooks = await db.query<{ session_id: string; event_type: string }>(
+        `SELECT session_id, event_type FROM webhook_events WHERE session_id = ANY($1::text[])`,
+        [[sidQuarantine, sidHold]],
+      );
+      const mapWh = new Map(webhooks.rows.map((w) => [w.session_id, w.event_type]));
+      expect(mapWh.get(sidQuarantine)).toBe("checkout.session.compliance_quarantined");
+      expect(mapWh.get(sidHold)).toBe("checkout.session.compliance_hold");
     } finally {
       await db.end();
     }

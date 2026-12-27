@@ -5,6 +5,7 @@ import {
   buildSolanaAtomicSplitTransaction,
   findFinalizedSolanaReferencePayment,
   generateSolanaReferencePubkey,
+  SOLANA_MAINNET_EURC_MINT,
   SOLANA_MAINNET_USDC_MINT,
 } from "./index.js";
 
@@ -199,5 +200,76 @@ describe("@zerohold/solana-pay contractless 1-leg direct & 2-leg split + O(1) re
     expect(verified?.signature).toBe("5FeeStrippedTx222");
     expect(verified?.platformFeeReceivedRaw).toBe(0n);
     expect(verified?.fullSplitSatisfied).toBe(false);
+  });
+
+  it("supports official Circle EURC Mint on Solana with 1-leg direct 1:1 Euro settlement and O(1) reference verification", async () => {
+    expect(SOLANA_MAINNET_EURC_MINT.toBase58()).toBe(
+      "HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr",
+    );
+
+    const buyer = Keypair.generate().publicKey;
+    const merchant = Keypair.generate().publicKey;
+    const reference = generateSolanaReferencePubkey();
+    const dummyBlockhash = Keypair.generate().publicKey.toBase58();
+
+    const vtx = await buildSolanaAtomicSplitTransaction({
+      recentBlockhash: dummyBlockhash,
+      buyer,
+      merchantWallet: merchant,
+      mint: SOLANA_MAINNET_EURC_MINT,
+      decimals: 6,
+      totalRawAmount: 100_000_000n, // 100.00 EURC (1:1 EUR parity)
+      feeRawAmount: 0n,
+      referencePubkey: reference,
+    });
+
+    expect(vtx.version).toBe(0);
+    expect(vtx.message.compiledInstructions.length).toBe(1);
+    const staticKeys = vtx.message.staticAccountKeys.map((k) => k.toBase58());
+    expect(staticKeys).toContain(SOLANA_MAINNET_EURC_MINT.toBase58());
+    expect(staticKeys).toContain(reference.toBase58());
+
+    const verifiedEurc = await findFinalizedSolanaReferencePayment({
+      referencePubkey: reference,
+      expectedMint: SOLANA_MAINNET_EURC_MINT,
+      expectedMerchantWallet: merchant,
+      expectedTotalRaw: 100_000_000n,
+      expectedFeeRaw: 0n,
+      connection: {
+        getSignaturesForAddress: async () => [
+          {
+            signature: "5SolanaEurcDirectTxSig111111111111111111111111111",
+            slot: 312_000_100,
+            err: null,
+            memo: null,
+          },
+        ],
+        getTransaction: async () =>
+          ({
+            slot: 312_000_100,
+            transaction: {
+              message: {
+                getAccountKeys: () => ({ staticAccountKeys: [buyer] }),
+              },
+            },
+            meta: {
+              err: null,
+              preTokenBalances: [],
+              postTokenBalances: [
+                {
+                  accountIndex: 1,
+                  mint: SOLANA_MAINNET_EURC_MINT.toBase58(),
+                  owner: merchant.toBase58(),
+                  uiTokenAmount: { amount: "100000000", decimals: 6, uiAmount: 100 },
+                },
+              ],
+            },
+          }) as never,
+      },
+    });
+
+    expect(verifiedEurc?.fullSplitSatisfied).toBe(true);
+    expect(verifiedEurc?.merchantReceivedRaw).toBe(100_000_000n);
+    expect(verifiedEurc?.totalPaidRaw).toBe(100_000_000n);
   });
 });

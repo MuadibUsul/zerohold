@@ -636,4 +636,166 @@ describe("ZeroholdRouter.sol & ZeroholdSubscriptionRouter.sol real EVM bytecode 
     expect((await evm.call(usdcAddr, usdcAbi, "balanceOf", [MERCHANT_ADDR])).decoded).toBe(expectedMerchantTotal);
     expect((await evm.call(usdcAddr, usdcAbi, "balanceOf", [FEE_WALLET_ADDR])).decoded).toBe(expectedFeeTotal);
   });
+
+  it("supports ERC-1271 Smart Accounts (Safe Multisig / Passkey Wallets) and executeBatchSubscriptionCharges with 0 custody", async () => {
+    const evm = await createBaseEvm();
+    const routerAbi = routerArtifact.abi as Abi;
+    const subAbi = subRouterArtifact.abi as Abi;
+    const usdcAbi = usdcArtifact.abi as Abi;
+    const smartWalletArtifact = artifacts["MockERC1271SmartWallet"]!;
+    const smartWalletAbi = smartWalletArtifact.abi as Abi;
+
+    // Deploy an ERC-1271 Smart Account for enterprise treasury subscriber AND an ERC-1271 HSM threshold quote signer
+    const smartSubscriberAddr = await evm.deploy(smartWalletAbi, smartWalletArtifact.bytecode, [
+      buyerAccount.address,
+    ]);
+    const smartQuoteSignerAddr = await evm.deploy(smartWalletAbi, smartWalletArtifact.bytecode, [
+      signerAccount.address,
+    ]);
+
+    const routerAddr = await evm.deploy(routerAbi, routerArtifact.bytecode, [
+      smartQuoteSignerAddr,
+      FEE_WALLET_ADDR,
+      zeroAddress,
+    ]);
+    const subRouterAddr = await evm.deploy(subAbi, subRouterArtifact.bytecode, [zeroAddress]);
+    const usdcAddr = await evm.deploy(usdcAbi, usdcArtifact.bytecode, ["USD Coin", "USDC", 6]);
+
+    // 1. Verify ERC-1271 threshold quoteSigner works on ZeroholdRouter
+    await evm.call(usdcAddr, usdcAbi, "mint", [buyerAccount.address, 200_000_000n]);
+    await evm.call(usdcAddr, usdcAbi, "approve", [routerAddr, 200_000_000n], buyerAccount.address);
+    const quote = {
+      sessionId: keccak256(toBytes("zh_cs_erc1271_quote_signer_01")),
+      merchant: MERCHANT_ADDR,
+      token: usdcAddr,
+      totalAmount: 50_000_000n,
+      feeAmount: 0n,
+      deadline: evm.getTimestamp() + 1800n,
+    };
+    const quoteSig = await signerAccount.signTypedData({
+      domain: { name: "ZeroholdRouter", version: "1", chainId: Number(CHAIN_ID), verifyingContract: routerAddr },
+      types: ORDER_QUOTE_TYPES,
+      primaryType: "OrderQuote",
+      message: quote,
+    });
+    await evm.call(routerAddr, routerAbi, "payOrder", [quote, quoteSig], buyerAccount.address);
+    expect((await evm.call(usdcAddr, usdcAbi, "balanceOf", [MERCHANT_ADDR])).decoded).toBe(50_000_000n);
+
+    // 2. Verify ERC-1271 Smart Account subscriber + EOA subscriber cleared together via executeBatchSubscriptionCharges
+    await evm.call(usdcAddr, usdcAbi, "mint", [smartSubscriberAddr, 500_000_000n]);
+    await evm.call(
+      smartSubscriberAddr,
+      smartWalletAbi,
+      "approveToken",
+      [usdcAddr, subRouterAddr, 500_000_000n],
+      buyerAccount.address,
+    );
+    await evm.call(usdcAddr, usdcAbi, "approve", [subRouterAddr, 150_000_000n], buyerAccount.address);
+
+    const smartMandate = {
+      subscriber: smartSubscriberAddr,
+      merchant: MERCHANT_ADDR,
+      token: usdcAddr,
+      maxAmountPerPeriod: 250_000_000n,
+      periodSeconds: 2_592_000n,
+      startTimestamp: evm.getTimestamp(),
+      expiryTimestamp: evm.getTimestamp() + 365n * 86_400n,
+      feeBps: 25n, // 0.25% enterprise clearing split
+      feeRecipient: FEE_WALLET_ADDR,
+      nonce: 0n,
+    };
+    const eoaMandate = {
+      subscriber: buyerAccount.address,
+      merchant: MERCHANT_ADDR,
+      token: usdcAddr,
+      maxAmountPerPeriod: 100_000_000n,
+      periodSeconds: 2_592_000n,
+      startTimestamp: evm.getTimestamp(),
+      expiryTimestamp: evm.getTimestamp() + 365n * 86_400n,
+      feeBps: 0n,
+      feeRecipient: zeroAddress,
+      nonce: 0n,
+    };
+
+    const domain = {
+      name: "ZeroholdSubscriptionRouter",
+      version: "1",
+      chainId: Number(CHAIN_ID),
+      verifyingContract: subRouterAddr,
+    };
+    const smartSig = await buyerAccount.signTypedData({
+      domain,
+      types: SUBSCRIPTION_MANDATE_TYPES,
+      primaryType: "SubscriptionMandate",
+      message: smartMandate,
+    });
+    const eoaSig = await buyerAccount.signTypedData({
+      domain,
+      types: SUBSCRIPTION_MANDATE_TYPES,
+      primaryType: "SubscriptionMandate",
+      message: eoaMandate,
+    });
+
+    // Attacker forged signature on Smart Wallet MUST revert with InvalidSubscriberSignature
+    const forgedSig = await attackerAccount.signTypedData({
+      domain,
+      types: SUBSCRIPTION_MANDATE_TYPES,
+      primaryType: "SubscriptionMandate",
+      message: smartMandate,
+    });
+    await expect(
+      evm.call(
+        subRouterAddr,
+        subAbi,
+        "executeSubscriptionCharge",
+        [smartMandate, forgedSig, 200_000_000n],
+        openKeeperAccount.address,
+      ),
+    ).rejects.toThrow("InvalidSubscriberSignature");
+
+    // Batch open-keeper settles both ERC-1271 Smart Wallet mandate ($200) and EOA mandate ($100) atomically!
+    await evm.call(
+      subRouterAddr,
+      subAbi,
+      "executeBatchSubscriptionCharges",
+      [
+        [smartMandate, eoaMandate],
+        [smartSig, eoaSig],
+        [200_000_000n, 100_000_000n],
+      ],
+      openKeeperAccount.address,
+    );
+
+    expect((await evm.call(usdcAddr, usdcAbi, "balanceOf", [subRouterAddr])).decoded).toBe(0n);
+    // 50M + (200M - 0.5M fee) + 100M = 349.5M
+    expect((await evm.call(usdcAddr, usdcAbi, "balanceOf", [MERCHANT_ADDR])).decoded).toBe(349_500_000n);
+    expect((await evm.call(usdcAddr, usdcAbi, "balanceOf", [FEE_WALLET_ADDR])).decoded).toBe(500_000n);
+
+    // Smart Wallet can unilaterally revoke its own mandate on-chain via callTarget
+    evm.setTimestamp(evm.getTimestamp() + 2_592_001n);
+    const smartMandateHash = (
+      await evm.call(subRouterAddr, subAbi, "hashMandate", [smartMandate])
+    ).decoded as Hex;
+    const revokeData = encodeFunctionData({
+      abi: subAbi,
+      functionName: "revokeMandate",
+      args: [smartMandateHash],
+    });
+    await evm.call(
+      smartSubscriberAddr,
+      smartWalletAbi,
+      "callTarget",
+      [subRouterAddr, revokeData],
+      buyerAccount.address,
+    );
+    await expect(
+      evm.call(
+        subRouterAddr,
+        subAbi,
+        "executeSubscriptionCharge",
+        [smartMandate, smartSig, 200_000_000n],
+        openKeeperAccount.address,
+      ),
+    ).rejects.toThrow("MandateIsRevoked");
+  });
 });

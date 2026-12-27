@@ -4,7 +4,7 @@ pragma solidity ^0.8.24;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
-import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
 interface ISubscriptionSanctionsList {
@@ -112,12 +112,36 @@ contract ZeroholdSubscriptionRouter is EIP712, ReentrancyGuard {
 
     /// @notice Permissionless open-keeper settlement entrypoint. Callable by any external EOA,
     ///         merchant self-executor, or decentralized keeper network strictly when all
-    ///         subscriber-signed EIP-712 invariants hold.
+    ///         subscriber-signed EIP-712 (EOA ECDSA or ERC-1271 Smart Account / Safe Multisig) invariants hold.
     function executeSubscriptionCharge(
         SubscriptionMandate calldata mandate,
         bytes calldata subscriberSignature,
         uint256 amount
     ) external nonReentrant {
+        _executeSingleCharge(mandate, subscriberSignature, amount);
+    }
+
+    /// @notice Batch open-keeper settlement entrypoint clearing multiple recurring mandates in a single block
+    ///         while upholding zero-custody balance invariants and universal EOA + ERC-1271 verification.
+    function executeBatchSubscriptionCharges(
+        SubscriptionMandate[] calldata mandates,
+        bytes[] calldata subscriberSignatures,
+        uint256[] calldata amounts
+    ) external nonReentrant {
+        uint256 len = mandates.length;
+        if (len == 0 || len != subscriberSignatures.length || len != amounts.length) {
+            revert InvalidParameters();
+        }
+        for (uint256 i = 0; i < len; ++i) {
+            _executeSingleCharge(mandates[i], subscriberSignatures[i], amounts[i]);
+        }
+    }
+
+    function _executeSingleCharge(
+        SubscriptionMandate calldata mandate,
+        bytes calldata subscriberSignature,
+        uint256 amount
+    ) internal {
         if (
             mandate.merchant == address(0) ||
             mandate.subscriber == address(0) ||
@@ -149,8 +173,11 @@ contract ZeroholdSubscriptionRouter is EIP712, ReentrancyGuard {
         if (mandate.nonce < subscriberMinNonce[mandate.subscriber]) revert MandateNonceInvalidated();
         if (block.timestamp < nextChargeTimestamp[mandateHash]) revert PeriodNotElapsed();
 
-        address recovered = ECDSA.recover(_hashTypedDataV4(mandateHash), subscriberSignature);
-        if (recovered != mandate.subscriber) revert InvalidSubscriberSignature();
+        bytes32 digest = _hashTypedDataV4(mandateHash);
+        // Supports both standard EOA ECDSA signatures AND ERC-1271 Smart Accounts (Safe Multisig / ERC-4337 / EIP-7702 Passkeys)
+        if (!SignatureChecker.isValidSignatureNow(mandate.subscriber, digest, subscriberSignature)) {
+            revert InvalidSubscriberSignature();
+        }
 
         uint256 nextAllowed = block.timestamp + mandate.periodSeconds;
         nextChargeTimestamp[mandateHash] = nextAllowed;

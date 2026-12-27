@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import Zerohold, {
   buildAgent402RequestHeaders,
+  buildAgent402SessionHeaders,
   signZeroholdWebhook,
   verifyZeroholdWebhook,
   withZerohold402,
@@ -66,11 +67,78 @@ describe("@zerohold/sdk zh_ native client, compat adapter, HMAC webhooks & HTTP 
       cancel_url: "https://acme.example/billing",
     });
 
-    const session = await zerohold.checkout.sessions.create(mapped);
+    const session = await zerohold.checkout.sessions.create({
+      ...mapped,
+      preferred_token: "EURC",
+    });
     expect(session.id).toBe("zh_cs_live_compat_01");
     expect(capturedBody.amount_usd).toBe("149.00");
+    expect(capturedBody.preferred_token).toBe("EURC");
     expect(capturedBody.description).toBe("Acme Cloud Pro Plan");
     expect(capturedTermsHeader).toBe("v1");
+
+    let lastPath = "";
+    let lastMethod = "";
+    const intentClient = new Zerohold("zh_mk_live_test_12345", {
+      apiBaseUrl: "http://mock.zerohold.local",
+      fetchImpl: (async (url, init) => {
+        const parsed = new URL(typeof url === "string" ? url : url.toString());
+        lastPath = parsed.pathname;
+        lastMethod = init?.method ?? "GET";
+        if (lastMethod === "GET") {
+          return new Response(JSON.stringify({ intents: [{ id: "zh_intent_001", status: "QUOTED" }] }), {
+            status: 200,
+          });
+        }
+        return new Response(
+          JSON.stringify({ ok: true, intent_id: "zh_intent_001", status: "FILLED" }),
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    });
+
+    const listRes = await intentClient.intents.list();
+    expect(lastMethod).toBe("GET");
+    expect(lastPath).toBe("/v1/intents");
+    expect(listRes.intents).toHaveLength(1);
+
+    const fillRes = await intentClient.intents.confirmFill("zh_intent_001", {
+      fill_tx_hash: `0x${"ab".repeat(32)}`,
+      origin_tx_hash: `0x${"cd".repeat(32)}`,
+    });
+    expect(lastMethod).toBe("POST");
+    expect(lastPath).toBe("/v1/intents/zh_intent_001/confirm-fill");
+    expect(fillRes.status).toBe("FILLED");
+
+    // v5 AML Radar compliance SDK client endpoints
+    const amlCalls: Array<{ method: string; path: string }> = [];
+    const amlClient = new Zerohold("zh_mk_live_test_12345", {
+      apiBaseUrl: "http://mock.zerohold.local",
+      fetchImpl: (async (url, init) => {
+        const parsed = new URL(typeof url === "string" ? url : url.toString());
+        const m = init?.method ?? "GET";
+        amlCalls.push({ method: m, path: parsed.pathname });
+        return new Response(JSON.stringify({ ok: true, entries: [], risk_events: [], held_sessions: [] }), {
+          status: 200,
+        });
+      }) as typeof fetch,
+    });
+    await amlClient.compliance.denylist.list();
+    await amlClient.compliance.denylist.add({ address: "0x1111111111111111111111111111111111111111", category: "MIXER" });
+    await amlClient.compliance.denylist.remove("zh_deny_1");
+    await amlClient.compliance.getPolicy();
+    await amlClient.compliance.updatePolicy({ max_single_tx_usd: "500.00" });
+    await amlClient.compliance.listRiskEvents();
+    await amlClient.compliance.reviewHeldSession("zh_cs_live_1", { action: "APPROVE_RELEASE" });
+    expect(amlCalls).toEqual([
+      { method: "GET", path: "/v1/compliance/denylist" },
+      { method: "POST", path: "/v1/compliance/denylist" },
+      { method: "DELETE", path: "/v1/compliance/denylist/zh_deny_1" },
+      { method: "GET", path: "/v1/compliance/policy" },
+      { method: "POST", path: "/v1/compliance/policy" },
+      { method: "GET", path: "/v1/compliance/risk-events" },
+      { method: "POST", path: "/v1/compliance/sessions/zh_cs_live_1/review" },
+    ]);
   });
 
   it("enforces HTTP 451 Geo-IP, ToS Link & X-Zerohold-Terms-Accept: v1, 403 pre-proof payer screening, and anti-replay in withZerohold402", async () => {
@@ -155,5 +223,36 @@ describe("@zerohold/sdk zh_ native client, compat adapter, HMAC webhooks & HTTP 
       new Request("http://localhost/api/mcp/search", { headers: headersWithTerms }),
     );
     expect(resReplay.status).toBe(402);
+
+    // 7. Sub-2ms Agent Session Pass (X-Zerohold-402-Session) metering without per-call L2 gas
+    let remainingBudget = 15_000n;
+    const sessionPassEndpoint = withZerohold402({
+      priceUsd: 0.005,
+      chain: "base",
+      merchantWallet: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+      verifySessionPass: async ({ sessionToken, requiredMicroUsd }) => {
+        if (sessionToken !== "zh_x402_pass_valid" || remainingBudget < requiredMicroUsd) {
+          return { allowed: false, reason: "Insufficient session budget" };
+        }
+        remainingBudget -= requiredMicroUsd;
+        return {
+          allowed: true,
+          payerAddress: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          remainingMicroUsd: remainingBudget.toString(),
+        };
+      },
+    })(async (_req, payment) => {
+      return new Response(
+        JSON.stringify({ ok: true, payer: payment.payerAddress }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const passHeaders = buildAgent402SessionHeaders("zh_x402_pass_valid");
+    const s1 = await sessionPassEndpoint(
+      new Request("http://localhost/api/mcp/fast", { headers: passHeaders }),
+    );
+    expect(s1.status).toBe(200);
+    expect(s1.headers.get("x-zerohold-402-remaining-micro-usd")).toBe("10000");
   });
 });

@@ -16,6 +16,9 @@ export const SOLANA_MAINNET_USDC_MINT = new PublicKey(
 export const SOLANA_MAINNET_USDT_MINT = new PublicKey(
   "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
 );
+export const SOLANA_MAINNET_EURC_MINT = new PublicKey(
+  "HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr",
+);
 
 export const MAX_SOLANA_PROTOCOL_FEE_BPS = 100n; // 1.00% hard ceiling
 

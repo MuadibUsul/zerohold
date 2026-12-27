@@ -1,6 +1,8 @@
 import { Connection, PublicKey } from "@solana/web3.js";
 import {
   createComplianceScreener,
+  evaluateAmlBehavioralRadar,
+  recordAmlRiskEvent,
   recordComplianceScreening,
   type ComplianceScreener,
   type ScreenAddressOptions,
@@ -32,17 +34,23 @@ export class SolanaReferenceIndexer {
     const active = await this.db.query<{
       id: string;
       merchant_id: string;
+      amount_usd_micro: string;
+      aml_alert_webhooks_enabled: boolean;
       solana_reference_pubkey: string;
       merchant_recipient_address: string;
       expected_raw_amount: string;
       fee_raw_amount: string;
       token_address: string;
     }>(
-      `SELECT cs.id, cs.merchant_id, cs.solana_reference_pubkey, cs.merchant_recipient_address,
+      `SELECT cs.id, cs.merchant_id,
+              cs.amount_usd_micro::text AS amount_usd_micro,
+              COALESCE(m.aml_alert_webhooks_enabled, FALSE) AS aml_alert_webhooks_enabled,
+              cs.solana_reference_pubkey, cs.merchant_recipient_address,
               COALESCE(cs.expected_raw_amount, cs.base_raw_amount)::text AS expected_raw_amount,
               COALESCE(cs.fee_raw_amount, 0)::text AS fee_raw_amount,
               st.token_address
        FROM checkout_sessions cs
+       JOIN merchants m ON m.id = cs.merchant_id
        JOIN supported_tokens st ON st.chain = 'solana' AND st.symbol = cs.locked_token
        WHERE cs.locked_chain = 'solana'
          AND cs.rail = 'SOLANA_ATOMIC'
@@ -69,26 +77,48 @@ export class SolanaReferenceIndexer {
 
       if (!verified) continue;
 
-      const screening = await this.screener.screenAddress(verified.payerAddress, {
-        ...this.screeningOptions,
-        chain: "solana",
-      });
+      const orderAmountMicroUsd = BigInt(row.amount_usd_micro);
+      const [screening, radar] = await Promise.all([
+        this.screener.screenAddress(verified.payerAddress, {
+          ...this.screeningOptions,
+          chain: "solana",
+        }),
+        evaluateAmlBehavioralRadar(this.db, {
+          merchantId: row.merchant_id,
+          sessionId: row.id,
+          payerAddress: verified.payerAddress,
+          chain: "solana",
+          orderAmountMicroUsd,
+          actionOverrideOnBlock: "COMPLIANCE_QUARANTINED",
+        }),
+      ]);
 
       const isFull =
         verified.fullSplitSatisfied &&
         verified.totalPaidRaw >= BigInt(row.expected_raw_amount);
-      const nextStatus = !isFull
-        ? "UNDERPAID"
-        : screening.allowed
-          ? "PAID"
-          : "COMPLIANCE_QUARANTINED";
-      const quarantineReason = !screening.allowed
-        ? screening.decision === "BLOCK_HIGH_RISK_KYT"
-          ? `Solana payer ${verified.payerAddress} quarantined by KYT risk screening`
-          : screening.sanctioned
-            ? `Solana payer ${verified.payerAddress} quarantined by OFAC SDN sanctions screening (${screening.source})`
-            : `Solana sanctions verification unavailable (${screening.error ?? screening.source}) — quarantined pending review`
-        : null;
+
+      let nextStatus: "UNDERPAID" | "PAID" | "COMPLIANCE_QUARANTINED" | "COMPLIANCE_HOLD";
+      let quarantineReason: string | null = null;
+
+      if (!isFull) {
+        nextStatus = "UNDERPAID";
+      } else if (!screening.allowed || radar.action === "BLOCK") {
+        nextStatus = "COMPLIANCE_QUARANTINED";
+        quarantineReason = !screening.allowed
+          ? screening.decision === "BLOCK_HIGH_RISK_KYT"
+            ? `Solana payer ${verified.payerAddress} quarantined by KYT risk screening`
+            : screening.sanctioned
+              ? `Solana payer ${verified.payerAddress} quarantined by OFAC SDN sanctions screening (${screening.source})`
+              : `Solana sanctions verification unavailable (${screening.error ?? screening.source}) — quarantined pending review`
+          : (radar.reason ??
+            `Solana payer ${verified.payerAddress} quarantined by AML Radar (${radar.ruleTriggered ?? "DYNAMIC_DENYLIST"})`);
+      } else if (radar.action === "COMPLIANCE_HOLD") {
+        nextStatus = "COMPLIANCE_HOLD";
+        quarantineReason =
+          radar.reason ?? "Held for AML behavioral velocity / anti-structuring review";
+      } else {
+        nextStatus = "PAID";
+      }
 
       const client = await this.db.connect();
       try {
@@ -108,6 +138,22 @@ export class SolanaReferenceIndexer {
                 ? "QUARANTINED_SANCTIONED"
                 : "QUARANTINED_ORACLE_UNAVAILABLE",
         });
+
+        if (isFull && !screening.allowed) {
+          await recordAmlRiskEvent(client, {
+            merchantId: row.merchant_id,
+            sessionId: row.id,
+            chain: "solana",
+            payerAddress: verified.payerAddress,
+            ruleTriggered: "SANCTIONS_QUARANTINE",
+            severity: "CRITICAL",
+            actionTaken: "COMPLIANCE_QUARANTINED",
+            amountUsdMicro: orderAmountMicroUsd,
+            detail:
+              quarantineReason ??
+              `Solana payer ${verified.payerAddress} quarantined by sanctions screening`,
+          });
+        }
 
         await client.query(
           `INSERT INTO onchain_payments (
@@ -140,7 +186,7 @@ export class SolanaReferenceIndexer {
           [nextStatus, verified.totalPaidRaw.toString(), row.id, quarantineReason],
         );
 
-        // Workstream 4.3: Suppress checkout.session.completed when COMPLIANCE_QUARANTINED!
+        // Workstream 4.3 & v5 AML Radar: Suppress checkout.session.completed on COMPLIANCE_QUARANTINED & COMPLIANCE_HOLD!
         if (nextStatus === "PAID") {
           await enqueueSessionWebhookEvent(client, {
             sessionId: row.id,
@@ -150,6 +196,22 @@ export class SolanaReferenceIndexer {
           await enqueueSessionWebhookEvent(client, {
             sessionId: row.id,
             eventType: "checkout.session.underpaid",
+          });
+        } else if (
+          nextStatus === "COMPLIANCE_QUARANTINED" &&
+          row.aml_alert_webhooks_enabled
+        ) {
+          await enqueueSessionWebhookEvent(client, {
+            sessionId: row.id,
+            eventType: "checkout.session.compliance_quarantined",
+          });
+        } else if (
+          nextStatus === "COMPLIANCE_HOLD" &&
+          row.aml_alert_webhooks_enabled
+        ) {
+          await enqueueSessionWebhookEvent(client, {
+            sessionId: row.id,
+            eventType: "checkout.session.compliance_hold",
           });
         }
 

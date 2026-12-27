@@ -1,13 +1,44 @@
+# Version control & local IDE metadata
 .git
 .gitignore
+.github
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+
+# Local environment secrets (never bake local .env* into container build context)
 .env
-.env.*
+.env*
 !.env.example
+
+# Dependencies & local database state
 node_modules
 **/node_modules
-**/.next
-**/.turbo
 .pglite-data
+**/.pglite-data
+
+# Build caches, compiled artifacts & exported container tarballs
+.turbo
+**/.turbo
+dist-images
+dist-images/**
+apps/*/.next
+**/.next
 **/dist
+**/out
+**/coverage
+**/artifacts
+**/cache
 **/*.tsbuildinfo
+*.tar
+*.tar.gz
+*.sha256
+*.log
+
+# Unit / integration test suites & internal specs (excluded from production build context)
+**/*.test.ts
+**/*.test.tsx
+**/*.spec.ts
+**/*.spec.tsx
 COMPLIANCE_REFACTOR_SPEC.md

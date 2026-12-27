@@ -7,17 +7,24 @@ import { createPublicClient, decodeEventLog, http, isAddress, type Address, type
 import { arbitrum, base, bsc, polygon } from "viem/chains";
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import {
+  addDynamicDenylistEntry,
+  buildCrossChainIntentQuote,
+  buildCryptographicSettlementReceipt,
   buildOtpAuthUri,
   canUseDirectTransferRail,
   CHAINALYSIS_ORACLE_BY_CHAIN,
   CHAINALYSIS_SANCTIONS_ORACLE_ADDRESS,
+  checkDynamicDenylist,
   computeRoutingFeeRaw,
   computeSessionBytes32,
+  computeTokenSettlementAmounts,
   createComplianceScreener,
   decryptSecret,
   encryptSecret,
+  evaluateAmlBehavioralRadar,
   evaluateGeoIpHeaders,
   formatMicroUsd,
+  formatPresentmentMinor,
   formatTokenRaw,
   generateMerchantApiKeys,
   generateTotpSecret,
@@ -26,13 +33,20 @@ import {
   MAX_PROTOCOL_FEE_BPS,
   microUsdToTokenRaw,
   parseUsdToMicroUsd,
+  recordAmlRiskEvent,
   recordComplianceScreening,
+  removeDynamicDenylistEntry,
   resolveEffectiveFeeBps,
   resolveFeeRoutingMode,
+  resolvePresentmentQuote,
+  settleSessionCreditDeduction,
   signRouterOrderQuote,
+  SUPPORTED_PRESENTMENT_CURRENCIES,
   topUpMerchantCreditTank,
+  verifyCryptographicSettlementReceipt,
   verifyTotpCodeWithStep,
   type ComplianceScreeningContext,
+  type CrossChainIntentQuote,
   type FeeRoutingMode,
   type KytAdapterFn,
   type OracleReaderFn,
@@ -51,6 +65,7 @@ import {
 } from "@zerohold/solana-pay";
 import {
   assertSafeWebhookUrl,
+  enqueueLowCreditWebhookEvent,
   enqueueSessionWebhookEvent,
   ERC20_TRANSFER_EVENT,
   EvmChainIndexer,
@@ -208,7 +223,11 @@ export function createApiApp(
     await next();
     c.header("X-Content-Type-Options", "nosniff");
     c.header("X-Frame-Options", "DENY");
-    if (c.req.path.startsWith("/v1/merchants") || c.req.path.startsWith("/v1/webhooks")) {
+    if (
+      c.req.path.startsWith("/v1/merchants") ||
+      c.req.path.startsWith("/v1/webhooks") ||
+      c.req.path.startsWith("/v1/compliance")
+    ) {
       c.header("Cache-Control", "no-store");
     }
   });
@@ -243,8 +262,16 @@ export function createApiApp(
       allowHeaders: [
         "Content-Type",
         "Authorization",
+        "Idempotency-Key",
         "X-Zerohold-402-Payment",
+        "X-Zerohold-402-Session",
         "X-Zerohold-Terms-Accept",
+      ],
+      exposeHeaders: [
+        "X-Zerohold-Idempotent-Replayed",
+        "X-Zerohold-Idempotency-Key",
+        "X-Zerohold-402-Remaining-Micro-Usd",
+        "X-Zerohold-402-Receipt",
       ],
       allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     }),
@@ -611,15 +638,41 @@ export function createApiApp(
     return c.json({
       status: "ok",
       service: "zerohold-api-gateway",
+      version: "3.0.0",
       custodyModel: "ZERO_BALANCE_NON_CUSTODIAL",
       feeRoutingMode: defaultFeeRoutingMode,
       maxProtocolFeeBps: MAX_PROTOCOL_FEE_BPS,
       defaultRoutingFeeBps: defaultFeeRoutingMode === "PROTOCOL_SPLIT" ? 40 : 0,
+      capabilities: [
+        "ERC1271_SMART_ACCOUNTS",
+        "MULTI_CURRENCY_PRESENTMENT",
+        "NATIVE_EURC_PARITY",
+        "ERC7683_CROSS_CHAIN_INTENTS",
+        "IDEMPOTENCY_KEYS",
+        "CRYPTOGRAPHIC_RECEIPTS",
+        "REUSABLE_PAYMENT_LINKS",
+        "X402_AGENT_SESSION_PASSES",
+        "DYNAMIC_AML_DENYLIST",
+        "ANTI_STRUCTURING_RADAR",
+      ],
       ofacOracle: CHAINALYSIS_SANCTIONS_ORACLE_ADDRESS,
       ofacOraclesByChain: CHAINALYSIS_ORACLE_BY_CHAIN,
       failClosedScreening: true,
       routers: ROUTER_ADDRESSES,
       supportedTokens: tokens.rows,
+    });
+  });
+
+  app.get("/v1/currencies", (c) => {
+    return c.json({
+      currencies: Object.values(SUPPORTED_PRESENTMENT_CURRENCIES).map((spec) => ({
+        code: spec.code,
+        symbol: spec.symbol.trim(),
+        decimals: spec.decimals,
+        label: spec.label,
+        reference_fx_micro_usd: spec.defaultFxMicroUsdPerMajor.toString(),
+        reference_fx_usd: formatMicroUsd(spec.defaultFxMicroUsdPerMajor, 4),
+      })),
     });
   });
 
@@ -1341,14 +1394,835 @@ export function createApiApp(
   });
 
   // ---------------------------------------------------------------------------
-  // 3. Checkout Sessions (/v1/checkout/sessions) — Non-Custodial Dual-Rail Routing
+  // 2B. v5 Enterprise Compliance & AML Radar Management (/v1/compliance/*)
+  // ---------------------------------------------------------------------------
+  app.get("/v1/compliance/denylist", async (c) => {
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    const rows = await db.query<{
+      id: string;
+      merchant_id: string | null;
+      chain: string;
+      address_norm: string;
+      address_display: string;
+      reason: string;
+      category: string;
+      source: string;
+      active: boolean;
+      expires_at: string | null;
+      created_at: string;
+    }>(
+      `SELECT id, merchant_id, chain, address_norm, address_display,
+              reason, category, source, active,
+              expires_at::text, created_at::text
+       FROM compliance_denylist
+       WHERE active = TRUE
+         AND (expires_at IS NULL OR expires_at > NOW())
+         AND (merchant_id IS NULL OR merchant_id = $1)
+       ORDER BY created_at DESC
+       LIMIT 100`,
+      [merchant.id],
+    );
+
+    const entries = rows.rows.map((r) => ({
+      ...r,
+      address: r.address_display,
+      scope: (r.merchant_id === null ? "GLOBAL" : "MERCHANT") as "GLOBAL" | "MERCHANT",
+    }));
+
+    return c.json({ entries, denylist: entries });
+  });
+
+  app.post("/v1/compliance/denylist", async (c) => {
+    if (!checkRateLimit(c, "compliance_denylist_add", 30, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      address?: string;
+      chain?: string;
+      reason?: string;
+      category?: string;
+      expires_at?: string | null;
+    };
+
+    if (!body.address || !body.address.trim()) {
+      return c.json({ error: { code: "address_required", message: "address is required" } }, 400);
+    }
+
+    try {
+      const cleanReason = body.reason?.trim() || "Manual merchant AML blacklist block";
+      const created = await addDynamicDenylistEntry(db, {
+        merchantId: merchant.id,
+        chain: body.chain?.trim() || "ANY",
+        address: body.address.trim(),
+        reason: cleanReason,
+        category: body.category?.trim() || "MANUAL_AML_BLOCK",
+        source: "CONSOLE_ADMIN",
+        expiresAt: body.expires_at ?? null,
+      });
+
+      const entryObj = {
+        id: created.id,
+        merchant_id: merchant.id,
+        scope: "MERCHANT" as const,
+        chain: created.chain,
+        address: created.addressDisplay,
+        address_display: created.addressDisplay,
+        address_norm: created.addressNorm,
+        reason: cleanReason,
+        category: created.category,
+        source: "CONSOLE_ADMIN",
+        active: true,
+        expires_at: body.expires_at ?? null,
+        created_at: new Date().toISOString(),
+      };
+
+      return c.json({ ok: true, entry: entryObj, ...entryObj }, 201);
+    } catch (err: unknown) {
+      return c.json(
+        {
+          error: {
+            code: "invalid_denylist_address",
+            message: err instanceof Error ? err.message : String(err),
+          },
+        },
+        400,
+      );
+    }
+  });
+
+  app.delete("/v1/compliance/denylist/:id", async (c) => {
+    if (!checkRateLimit(c, "compliance_denylist_remove", 30, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    const entryId = c.req.param("id");
+    const removed = await removeDynamicDenylistEntry(db, {
+      id: entryId,
+      merchantId: merchant.id,
+    });
+    if (!removed) {
+      return c.json(
+        {
+          error: {
+            code: "denylist_entry_not_found",
+            message: "Denylist entry not found or not owned by this merchant",
+          },
+        },
+        404,
+      );
+    }
+    return c.json({ ok: true, id: entryId });
+  });
+
+  app.get("/v1/compliance/policy", async (c) => {
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    const res = await db.query<{
+      aml_max_single_tx_micro_usd: string;
+      aml_max_payer_24h_micro_usd: string;
+      aml_max_structuring_tx_1h: number;
+      aml_block_self_dealing: boolean;
+      aml_alert_webhooks_enabled: boolean;
+    }>(
+      `SELECT aml_max_single_tx_micro_usd::text,
+              aml_max_payer_24h_micro_usd::text,
+              aml_max_structuring_tx_1h,
+              aml_block_self_dealing,
+              aml_alert_webhooks_enabled
+       FROM merchants
+       WHERE id = $1`,
+      [merchant.id],
+    );
+
+    const row = res.rows[0]!;
+    const policy = {
+      max_single_tx_usd: formatMicroUsd(BigInt(row.aml_max_single_tx_micro_usd), 2),
+      max_single_tx_micro_usd: row.aml_max_single_tx_micro_usd,
+      max_payer_24h_usd: formatMicroUsd(BigInt(row.aml_max_payer_24h_micro_usd), 2),
+      max_payer_24h_micro_usd: row.aml_max_payer_24h_micro_usd,
+      max_structuring_tx_1h: Number(row.aml_max_structuring_tx_1h),
+      block_self_dealing: Boolean(row.aml_block_self_dealing),
+      alert_webhooks_enabled: Boolean(row.aml_alert_webhooks_enabled),
+    };
+    return c.json({ policy, ...policy });
+  });
+
+  app.post("/v1/compliance/policy", async (c) => {
+    if (!checkRateLimit(c, "compliance_policy_update", 20, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      max_single_tx_usd?: string | number;
+      max_payer_24h_usd?: string | number;
+      max_structuring_tx_1h?: number;
+      block_self_dealing?: boolean;
+      alert_webhooks_enabled?: boolean;
+    };
+
+    const currentRes = await db.query<{
+      aml_max_single_tx_micro_usd: string;
+      aml_max_payer_24h_micro_usd: string;
+      aml_max_structuring_tx_1h: number;
+      aml_block_self_dealing: boolean;
+      aml_alert_webhooks_enabled: boolean;
+    }>(
+      `SELECT aml_max_single_tx_micro_usd::text,
+              aml_max_payer_24h_micro_usd::text,
+              aml_max_structuring_tx_1h,
+              aml_block_self_dealing,
+              aml_alert_webhooks_enabled
+       FROM merchants
+       WHERE id = $1`,
+      [merchant.id],
+    );
+    const cur = currentRes.rows[0]!;
+
+    try {
+      const nextSingleMicro =
+        body.max_single_tx_usd !== undefined
+          ? parseUsdToMicroUsd(body.max_single_tx_usd)
+          : BigInt(cur.aml_max_single_tx_micro_usd);
+      const nextPayer24hMicro =
+        body.max_payer_24h_usd !== undefined
+          ? parseUsdToMicroUsd(body.max_payer_24h_usd)
+          : BigInt(cur.aml_max_payer_24h_micro_usd);
+      const nextStructuring1h =
+        body.max_structuring_tx_1h !== undefined
+          ? Number(body.max_structuring_tx_1h)
+          : Number(cur.aml_max_structuring_tx_1h);
+
+      if (
+        !Number.isInteger(nextStructuring1h) ||
+        nextStructuring1h < 1 ||
+        nextStructuring1h > 1000
+      ) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_structuring_limit",
+              message: "max_structuring_tx_1h must be an integer between 1 and 1000.",
+            },
+          },
+          400,
+        );
+      }
+
+      const nextBlockSelfDealing =
+        body.block_self_dealing !== undefined
+          ? Boolean(body.block_self_dealing)
+          : Boolean(cur.aml_block_self_dealing);
+      const nextAlertWebhooks =
+        body.alert_webhooks_enabled !== undefined
+          ? Boolean(body.alert_webhooks_enabled)
+          : Boolean(cur.aml_alert_webhooks_enabled);
+
+      await db.query(
+        `UPDATE merchants
+         SET aml_max_single_tx_micro_usd = $1::bigint,
+             aml_max_payer_24h_micro_usd = $2::bigint,
+             aml_max_structuring_tx_1h = $3::int,
+             aml_block_self_dealing = $4::boolean,
+             aml_alert_webhooks_enabled = $5::boolean
+         WHERE id = $6`,
+        [
+          nextSingleMicro.toString(),
+          nextPayer24hMicro.toString(),
+          nextStructuring1h,
+          nextBlockSelfDealing,
+          nextAlertWebhooks,
+          merchant.id,
+        ],
+      );
+
+      const policy = {
+        max_single_tx_usd: formatMicroUsd(nextSingleMicro, 2),
+        max_single_tx_micro_usd: nextSingleMicro.toString(),
+        max_payer_24h_usd: formatMicroUsd(nextPayer24hMicro, 2),
+        max_payer_24h_micro_usd: nextPayer24hMicro.toString(),
+        max_structuring_tx_1h: nextStructuring1h,
+        block_self_dealing: nextBlockSelfDealing,
+        alert_webhooks_enabled: nextAlertWebhooks,
+      };
+
+      return c.json({ ok: true, policy, ...policy });
+    } catch (err: unknown) {
+      return c.json(
+        {
+          error: {
+            code: "invalid_aml_policy",
+            message: err instanceof Error ? err.message : String(err),
+          },
+        },
+        400,
+      );
+    }
+  });
+
+  app.get("/v1/compliance/risk-events", async (c) => {
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    const [eventsRes, heldRes] = await Promise.all([
+      db.query<{
+        id: string;
+        merchant_id: string;
+        session_id: string | null;
+        chain: string | null;
+        payer_address: string;
+        rule_triggered: string;
+        severity: string;
+        action_taken: string;
+        amount_usd_micro: string;
+        detail: string;
+        resolved: boolean;
+        resolution_note: string | null;
+        resolved_at: string | null;
+        created_at: string;
+      }>(
+        `SELECT id, merchant_id, session_id, chain, payer_address,
+                rule_triggered, severity, action_taken,
+                amount_usd_micro::text, detail, resolved,
+                resolution_note, resolved_at::text, created_at::text
+         FROM aml_risk_events
+         WHERE merchant_id = $1
+         ORDER BY created_at DESC
+         LIMIT 50`,
+        [merchant.id],
+      ),
+      db.query<{
+        id: string;
+        client_reference_id: string | null;
+        customer_email: string | null;
+        description: string | null;
+        amount_usd_micro: string;
+        locked_chain: string | null;
+        locked_token: string | null;
+        rail: string | null;
+        status: string;
+        compliance_hold_reason: string | null;
+        created_at: string;
+        tx_hash: string | null;
+        payer_address: string | null;
+      }>(
+        `SELECT cs.id, cs.client_reference_id, cs.customer_email, cs.description,
+                cs.amount_usd_micro::text, cs.locked_chain::text, cs.locked_token,
+                cs.rail::text, cs.status::text, cs.compliance_hold_reason, cs.created_at::text,
+                op.tx_hash, op.payer_address
+         FROM checkout_sessions cs
+         LEFT JOIN LATERAL (
+           SELECT tx_hash, payer_address
+           FROM onchain_payments
+           WHERE session_id = cs.id AND orphaned = FALSE
+           ORDER BY block_number DESC
+           LIMIT 1
+         ) op ON TRUE
+         WHERE cs.merchant_id = $1
+           AND cs.status IN ('COMPLIANCE_HOLD', 'COMPLIANCE_QUARANTINED')
+         ORDER BY cs.created_at DESC
+         LIMIT 50`,
+        [merchant.id],
+      ),
+    ]);
+
+    const riskEvents = eventsRes.rows.map((e) => ({
+      ...e,
+      amount_usd: formatMicroUsd(BigInt(e.amount_usd_micro || "0"), 2),
+    }));
+    const heldSessions = heldRes.rows.map((s) => ({
+      ...s,
+      amount_usd: formatMicroUsd(BigInt(s.amount_usd_micro), 2),
+      releasable: s.status === "COMPLIANCE_HOLD",
+    }));
+
+    return c.json({
+      risk_events: riskEvents,
+      events: riskEvents,
+      held_sessions: heldSessions,
+      sessions: heldSessions,
+    });
+  });
+
+  app.post("/v1/compliance/sessions/:id/review", async (c) => {
+    if (!checkRateLimit(c, "compliance_session_review", 20, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    const sessionId = c.req.param("id");
+    const body = (await c.req.json().catch(() => ({}))) as {
+      action?: "APPROVE_RELEASE" | "PERMANENT_QUARANTINE_AND_DENYLIST";
+      note?: string;
+    };
+
+    if (
+      body.action !== "APPROVE_RELEASE" &&
+      body.action !== "PERMANENT_QUARANTINE_AND_DENYLIST"
+    ) {
+      return c.json(
+        {
+          error: {
+            code: "invalid_review_action",
+            message:
+              'action must be "APPROVE_RELEASE" or "PERMANENT_QUARANTINE_AND_DENYLIST".',
+          },
+        },
+        400,
+      );
+    }
+
+    const sRes = await db.query<{
+      id: string;
+      merchant_id: string;
+      status: string;
+      locked_chain: string | null;
+      aml_alert_webhooks_enabled: boolean;
+    }>(
+      `SELECT cs.id, cs.merchant_id, cs.status::text, cs.locked_chain::text,
+              COALESCE(m.aml_alert_webhooks_enabled, FALSE) AS aml_alert_webhooks_enabled
+       FROM checkout_sessions cs
+       JOIN merchants m ON m.id = cs.merchant_id
+       WHERE cs.id = $1 AND cs.merchant_id = $2`,
+      [sessionId, merchant.id],
+    );
+    const session = sRes.rows[0];
+    if (!session) {
+      return c.json(
+        { error: { code: "session_not_found", message: "Checkout session not found" } },
+        404,
+      );
+    }
+
+    if (body.action === "APPROVE_RELEASE") {
+      if (session.status === "COMPLIANCE_QUARANTINED") {
+        return c.json(
+          {
+            error: {
+              code: "cannot_release_sanctioned_quarantine",
+              message:
+                "COMPLIANCE_QUARANTINED sessions (OFAC SDN sanctions, KYT ransomware/mixer exposure, or dynamic AML denylist) are locked and cannot be force-released.",
+            },
+          },
+          403,
+        );
+      }
+      if (session.status !== "COMPLIANCE_HOLD") {
+        return c.json(
+          {
+            error: {
+              code: "session_not_in_compliance_hold",
+              message: `Only COMPLIANCE_HOLD sessions can be approved and released (current status: ${session.status}).`,
+            },
+          },
+          409,
+        );
+      }
+
+      const reviewNote =
+        body.note?.trim() || "Approved and released after merchant AML compliance review";
+      const client = await db.connect();
+      let webhookEventId: string | null = null;
+      try {
+        await client.query("BEGIN");
+        await client.query(
+          `UPDATE checkout_sessions
+           SET status = 'PAID',
+               paid_at = COALESCE(paid_at, NOW()),
+               compliance_hold_reason = $1
+           WHERE id = $2`,
+          [`Released: ${reviewNote}`, session.id],
+        );
+        await client.query(
+          `UPDATE onchain_payments
+           SET finalized_at = COALESCE(finalized_at, NOW())
+           WHERE session_id = $1 AND orphaned = FALSE`,
+          [session.id],
+        );
+
+        const creditRes = await settleSessionCreditDeduction(client, session.id);
+        if (creditRes.deducted && creditRes.lowBalanceAlertTriggered) {
+          await enqueueLowCreditWebhookEvent(
+            client,
+            merchant.id,
+            creditRes.balanceAfterMicroUsd,
+          );
+        }
+
+        await client.query(
+          `UPDATE aml_risk_events
+           SET resolved = TRUE,
+               resolution_note = $1,
+               resolved_at = NOW()
+           WHERE session_id = $2 AND merchant_id = $3`,
+          [reviewNote, session.id, merchant.id],
+        );
+
+        webhookEventId = await enqueueSessionWebhookEvent(client, {
+          sessionId: session.id,
+          eventType: "checkout.session.completed",
+        });
+
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+      } finally {
+        client.release();
+      }
+
+      await webhookEngine.processDueWebhooks();
+
+      return c.json({
+        ok: true,
+        session_id: session.id,
+        status: "PAID",
+        action: "APPROVE_RELEASE",
+        webhook_event_id: webhookEventId,
+      });
+    }
+
+    // PERMANENT_QUARANTINE_AND_DENYLIST
+    if (
+      session.status !== "COMPLIANCE_HOLD" &&
+      session.status !== "COMPLIANCE_QUARANTINED"
+    ) {
+      return c.json(
+        {
+          error: {
+            code: "invalid_session_review_state",
+            message: `Session must be in COMPLIANCE_HOLD or COMPLIANCE_QUARANTINED (current: ${session.status}).`,
+          },
+        },
+        409,
+      );
+    }
+
+    const opRes = await db.query<{ payer_address: string; chain: string }>(
+      `SELECT payer_address, chain::text
+       FROM onchain_payments
+       WHERE session_id = $1 AND orphaned = FALSE
+       ORDER BY block_number DESC
+       LIMIT 1`,
+      [session.id],
+    );
+    const payerRow = opRes.rows[0];
+    const quarantineNote =
+      body.note?.trim() ||
+      `Permanently quarantined & payer blacklisted from session ${session.id}`;
+
+    const client = await db.connect();
+    let denylistEntryId: string | null = null;
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `UPDATE checkout_sessions
+         SET status = 'COMPLIANCE_QUARANTINED',
+             compliance_hold_reason = $1
+         WHERE id = $2`,
+        [quarantineNote, session.id],
+      );
+      await client.query(
+        `UPDATE aml_risk_events
+         SET resolved = TRUE,
+             resolution_note = $1,
+             resolved_at = NOW()
+         WHERE session_id = $2 AND merchant_id = $3`,
+        [quarantineNote, session.id, merchant.id],
+      );
+
+      if (payerRow?.payer_address) {
+        const added = await addDynamicDenylistEntry(client, {
+          merchantId: merchant.id,
+          chain: "ANY",
+          address: payerRow.payer_address,
+          reason: quarantineNote,
+          category: "MANUAL_AML_BLOCK",
+          source: "QUARANTINE_REVIEW",
+        });
+        denylistEntryId = added.id;
+      }
+
+      if (session.aml_alert_webhooks_enabled) {
+        await enqueueSessionWebhookEvent(client, {
+          sessionId: session.id,
+          eventType: "checkout.session.compliance_quarantined",
+        });
+      }
+
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    if (session.aml_alert_webhooks_enabled) {
+      await webhookEngine.processDueWebhooks();
+    }
+
+    return c.json({
+      ok: true,
+      session_id: session.id,
+      status: "COMPLIANCE_QUARANTINED",
+      action: "PERMANENT_QUARANTINE_AND_DENYLIST",
+      denylisted_payer: payerRow?.payer_address ?? null,
+      denylist_entry_id: denylistEntryId,
+    });
+  });
+
+  app.get("/v1/compliance/sar-export.json", async (c) => {
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    const [policyRes, sessionsRes, riskEventsRes, denylistRes] = await Promise.all([
+      db.query<{
+        aml_max_single_tx_micro_usd: string;
+        aml_max_payer_24h_micro_usd: string;
+        aml_max_structuring_tx_1h: number;
+        aml_block_self_dealing: boolean;
+        aml_alert_webhooks_enabled: boolean;
+      }>(
+        `SELECT aml_max_single_tx_micro_usd::text,
+                aml_max_payer_24h_micro_usd::text,
+                aml_max_structuring_tx_1h,
+                aml_block_self_dealing,
+                aml_alert_webhooks_enabled
+         FROM merchants
+         WHERE id = $1`,
+        [merchant.id],
+      ),
+      db.query<{
+        id: string;
+        client_reference_id: string | null;
+        customer_email: string | null;
+        amount_usd_micro: string;
+        locked_chain: string | null;
+        locked_token: string | null;
+        rail: string | null;
+        status: string;
+        compliance_hold_reason: string | null;
+        created_at: string;
+        tx_hash: string | null;
+        payer_address: string | null;
+      }>(
+        `SELECT cs.id, cs.client_reference_id, cs.customer_email,
+                cs.amount_usd_micro::text, cs.locked_chain::text, cs.locked_token,
+                cs.rail::text, cs.status::text, cs.compliance_hold_reason, cs.created_at::text,
+                op.tx_hash, op.payer_address
+         FROM checkout_sessions cs
+         LEFT JOIN LATERAL (
+           SELECT tx_hash, payer_address
+           FROM onchain_payments
+           WHERE session_id = cs.id AND orphaned = FALSE
+           ORDER BY block_number DESC
+           LIMIT 1
+         ) op ON TRUE
+         WHERE cs.merchant_id = $1
+           AND cs.status IN ('COMPLIANCE_HOLD', 'COMPLIANCE_QUARANTINED')
+         ORDER BY cs.created_at DESC
+         LIMIT 200`,
+        [merchant.id],
+      ),
+      db.query<{
+        id: string;
+        session_id: string | null;
+        chain: string | null;
+        payer_address: string;
+        rule_triggered: string;
+        severity: string;
+        action_taken: string;
+        amount_usd_micro: string;
+        detail: string;
+        resolved: boolean;
+        resolution_note: string | null;
+        resolved_at: string | null;
+        created_at: string;
+      }>(
+        `SELECT id, session_id, chain, payer_address, rule_triggered, severity, action_taken,
+                amount_usd_micro::text, detail, resolved, resolution_note,
+                resolved_at::text, created_at::text
+         FROM aml_risk_events
+         WHERE merchant_id = $1
+         ORDER BY created_at DESC
+         LIMIT 200`,
+        [merchant.id],
+      ),
+      db.query<{
+        id: string;
+        merchant_id: string | null;
+        chain: string;
+        address_norm: string;
+        address_display: string;
+        reason: string;
+        category: string;
+        source: string;
+        expires_at: string | null;
+        created_at: string;
+      }>(
+        `SELECT id, merchant_id, chain, address_norm, address_display,
+                reason, category, source, expires_at::text, created_at::text
+         FROM compliance_denylist
+         WHERE active = TRUE
+           AND (expires_at IS NULL OR expires_at > NOW())
+           AND (merchant_id IS NULL OR merchant_id = $1)
+         ORDER BY created_at DESC
+         LIMIT 200`,
+        [merchant.id],
+      ),
+    ]);
+
+    const pRow = policyRes.rows[0]!;
+    const report = {
+      schema: "zerohold.aml.sar.v5",
+      generated_at: new Date().toISOString(),
+      custody_model: "ZERO_BALANCE_NON_CUSTODIAL",
+      merchant: {
+        id: merchant.id,
+        name: merchant.name,
+        email: merchant.email,
+      },
+      policy: {
+        max_single_tx_usd: formatMicroUsd(BigInt(pRow.aml_max_single_tx_micro_usd), 2),
+        max_payer_24h_usd: formatMicroUsd(BigInt(pRow.aml_max_payer_24h_micro_usd), 2),
+        max_structuring_tx_1h: Number(pRow.aml_max_structuring_tx_1h),
+        block_self_dealing: Boolean(pRow.aml_block_self_dealing),
+        alert_webhooks_enabled: Boolean(pRow.aml_alert_webhooks_enabled),
+      },
+      quarantined_and_held_sessions: sessionsRes.rows.map((s) => ({
+        ...s,
+        amount_usd: formatMicroUsd(BigInt(s.amount_usd_micro), 2),
+      })),
+      risk_events: riskEventsRes.rows.map((e) => ({
+        ...e,
+        amount_usd: formatMicroUsd(BigInt(e.amount_usd_micro || "0"), 2),
+      })),
+      active_denylist: denylistRes.rows.map((d) => ({
+        ...d,
+        scope: d.merchant_id === null ? "GLOBAL" : "MERCHANT",
+      })),
+    };
+
+    return new Response(JSON.stringify(report, null, 2), {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "content-disposition": `attachment; filename="zerohold-sar-audit-${merchant.id}.json"`,
+      },
+    });
+  });
+
+  /**
+   * Stripe-grade Idempotency-Key execution wrapper for mutating merchant endpoints.
+   * Replays identical responses on network retries and rejects key reuse with mutated payloads (409 Conflict).
+   */
+  async function executeIdempotentJson(
+    c: Context,
+    merchantId: string,
+    rawBodyText: string,
+    compute: () => Promise<{
+      status: 200 | 201 | 400 | 401 | 402 | 403 | 404 | 409 | 429 | 500 | 503;
+      body: Record<string, unknown>;
+    }>,
+  ) {
+    const rawKey = c.req.header("idempotency-key")?.trim();
+    if (!rawKey) {
+      const res = await compute();
+      return c.json(res.body, res.status);
+    }
+    if (rawKey.length > 255) {
+      return c.json(
+        { error: { code: "invalid_idempotency_key", message: "Idempotency-Key must be <= 255 characters." } },
+        400,
+      );
+    }
+    const reqSha256 = crypto
+      .createHash("sha256")
+      .update(`${c.req.method}:${c.req.path}:${rawBodyText}`, "utf8")
+      .digest("hex");
+
+    const existing = await db.query<{
+      request_sha256: string;
+      response_status: number;
+      response_body_json: Record<string, unknown>;
+    }>(
+      `SELECT request_sha256, response_status, response_body_json
+       FROM idempotency_records
+       WHERE merchant_id = $1 AND idempotency_key = $2 AND expires_at > NOW()`,
+      [merchantId, rawKey],
+    );
+
+    const hit = existing.rows[0];
+    if (hit) {
+      if (hit.request_sha256 !== reqSha256) {
+        return c.json(
+          {
+            error: {
+              code: "idempotency_key_payload_mismatch",
+              message:
+                "Idempotency-Key was already used with a different request payload. Generate a new Idempotency-Key for modified parameters.",
+            },
+          },
+          409,
+        );
+      }
+      c.header("X-Zerohold-Idempotent-Replayed", "true");
+      c.header("X-Zerohold-Idempotency-Key", rawKey);
+      return c.json(hit.response_body_json, hit.response_status as 200 | 201);
+    }
+
+    const res = await compute();
+    if (res.status === 200 || res.status === 201) {
+      await db
+        .query(`DELETE FROM idempotency_records WHERE expires_at <= NOW()`)
+        .catch(() => {});
+      await db.query(
+        `INSERT INTO idempotency_records (
+           merchant_id, idempotency_key, method, path, request_sha256,
+           response_status, response_body_json, expires_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, NOW() + INTERVAL '24 hours')
+         ON CONFLICT (merchant_id, idempotency_key) DO NOTHING`,
+        [
+          merchantId,
+          rawKey,
+          c.req.method,
+          c.req.path,
+          reqSha256,
+          res.status,
+          JSON.stringify(res.body),
+        ],
+      );
+      c.header("X-Zerohold-Idempotency-Key", rawKey);
+    }
+    return c.json(res.body, res.status);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Checkout Sessions (/v1/checkout/sessions) — Multi-Currency Non-Custodial Clearing
   // ---------------------------------------------------------------------------
   app.post("/v1/checkout/sessions", async (c) => {
     const merchant = await resolveAuthenticatedMerchant(c);
     if (!merchant) return c.json({ error: { message: "Unauthorized secret key" } }, 401);
 
-    const body = (await c.req.json()) as {
+    const rawBodyText = await c.req.text();
+    let body: {
       amount_usd?: string | number;
+      amount?: string | number;
+      currency?: string;
+      fx_rate_micro_usd?: string | number;
+      tax_usd?: string | number;
+      invoice_number?: string;
       client_reference_id?: string;
       customer_email?: string;
       description?: string;
@@ -1358,173 +2232,238 @@ export function createApiApp(
       payer_chain?: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
       metadata?: Record<string, string>;
     };
+    try {
+      body = (rawBodyText ? JSON.parse(rawBodyText) : {}) as typeof body;
+    } catch {
+      return c.json({ error: { message: "Invalid JSON request body" } }, 400);
+    }
 
-    if (body.amount_usd === undefined || !body.success_url || !body.cancel_url) {
+    const rawAmountInput = body.amount ?? body.amount_usd;
+    if (rawAmountInput === undefined || !body.success_url || !body.cancel_url) {
       return c.json(
-        { error: { message: "amount_usd, success_url, and cancel_url are required" } },
+        { error: { message: "amount (or amount_usd), success_url, and cancel_url are required" } },
         400,
       );
     }
 
-    try {
-      const safeSuccessUrl = assertSafeRedirectUrl(body.success_url, "success_url");
-      const safeCancelUrl = assertSafeRedirectUrl(body.cancel_url, "cancel_url");
-      const amountUsdMicro = parseUsdToMicroUsd(body.amount_usd);
+    return executeIdempotentJson(c, merchant.id, rawBodyText, async () => {
+      try {
+        const safeSuccessUrl = assertSafeRedirectUrl(body.success_url!, "success_url");
+        const safeCancelUrl = assertSafeRedirectUrl(body.cancel_url!, "cancel_url");
 
-      // Workstream 4.2 Checkpoint 2: Screen bound merchant payout wallets (+ optional payer_address) at session creation
-      const boundWallets = await db.query<{
-        chain: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
-        address: string;
-      }>(
-        `SELECT chain::text AS chain, address FROM merchant_wallets WHERE merchant_id = $1 ORDER BY chain`,
-        [merchant.id],
-      );
-
-      const targetsToScreen: Array<{
-        chain: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
-        address: string;
-      }> = [];
-      const seenKeys = new Set<string>();
-      for (const w of boundWallets.rows) {
-        const repChain = w.chain === "solana" ? "solana" : "base";
-        const dedupeKey = `${repChain}:${w.address.toLowerCase()}`;
-        if (!seenKeys.has(dedupeKey)) {
-          seenKeys.add(dedupeKey);
-          targetsToScreen.push({ chain: repChain, address: w.address });
-        }
-      }
-      if (body.payer_address && body.payer_address.trim()) {
-        const inferredChain =
-          body.payer_chain ??
-          (body.payer_address.trim().startsWith("0x") ? "base" : "solana");
-        targetsToScreen.push({ chain: inferredChain, address: body.payer_address.trim() });
-      }
-
-      const verifiedScreenings: Array<{
-        chain: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
-        result: Awaited<ReturnType<typeof complianceScreener.screenAddress>>;
-      }> = [];
-
-      for (const target of targetsToScreen) {
-        const check = await complianceScreener.screenAddress(target.address, {
-          chain: target.chain,
+        const targetCurrency = body.amount !== undefined ? (body.currency ?? "USD") : (body.currency ?? "USD");
+        const presQuote = resolvePresentmentQuote({
+          amount: rawAmountInput,
+          currency: targetCurrency,
+          customFxRateMicroUsd: body.fx_rate_micro_usd ?? null,
         });
-        if (!check.allowed) {
-          await recordComplianceScreening(db, {
+        const taxMicroUsd =
+          body.tax_usd !== undefined && String(body.tax_usd).trim() !== "" && Number(body.tax_usd) > 0
+            ? parseUsdToMicroUsd(body.tax_usd)
+            : 0n;
+        const amountUsdMicro = presQuote.amountUsdMicro + taxMicroUsd;
+        const cleanInvoiceNumber = body.invoice_number?.trim() || null;
+
+        // Workstream 4.2 Checkpoint 2: Screen bound merchant payout wallets (+ optional payer_address) at session creation
+        const boundWallets = await db.query<{
+          chain: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
+          address: string;
+        }>(
+          `SELECT chain::text AS chain, address FROM merchant_wallets WHERE merchant_id = $1 ORDER BY chain`,
+          [merchant.id],
+        );
+
+        const targetsToScreen: Array<{
+          chain: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
+          address: string;
+        }> = [];
+        const seenKeys = new Set<string>();
+        for (const w of boundWallets.rows) {
+          const repChain = w.chain === "solana" ? "solana" : "base";
+          const dedupeKey = `${repChain}:${w.address.toLowerCase()}`;
+          if (!seenKeys.has(dedupeKey)) {
+            seenKeys.add(dedupeKey);
+            targetsToScreen.push({ chain: repChain, address: w.address });
+          }
+        }
+        if (body.payer_address && body.payer_address.trim()) {
+          const inferredChain =
+            body.payer_chain ??
+            (body.payer_address.trim().startsWith("0x") ? "base" : "solana");
+          targetsToScreen.push({ chain: inferredChain, address: body.payer_address.trim() });
+        }
+
+        const verifiedScreenings: Array<{
+          chain: "base" | "arbitrum" | "solana" | "polygon" | "bsc";
+          result: Awaited<ReturnType<typeof complianceScreener.screenAddress>>;
+        }> = [];
+
+        for (const target of targetsToScreen) {
+          const check = await complianceScreener.screenAddress(target.address, {
+            chain: target.chain,
+          });
+          if (!check.allowed) {
+            await recordComplianceScreening(db, {
+              merchantId: merchant.id,
+              sessionId: null,
+              chain: target.chain,
+              context: "CHECKOUT_SESSION_CREATE",
+              result: check,
+            });
+            const status = check.sanctioned ? 403 : !check.oracleAvailable ? 503 : 400;
+            return {
+              status,
+              body: {
+                error: {
+                  code: check.sanctioned
+                    ? "compliance_screening_rejected"
+                    : !check.oracleAvailable
+                      ? "ofac_oracle_unavailable"
+                      : "invalid_wallet_address",
+                  message: check.sanctioned
+                    ? "Checkout session blocked by sanctions or KYT compliance screening."
+                    : !check.oracleAvailable
+                      ? "Compliance screening oracle temporarily unavailable (fail-closed)."
+                      : (check.error ?? "Invalid wallet address"),
+                },
+              },
+            };
+          }
+          verifiedScreenings.push({ chain: target.chain, result: check });
+        }
+
+        if (body.payer_address && body.payer_address.trim()) {
+          const inferredPayerChain =
+            body.payer_chain ??
+            (body.payer_address.trim().startsWith("0x") ? "base" : "solana");
+          const createRadar = await evaluateAmlBehavioralRadar(db, {
             merchantId: merchant.id,
             sessionId: null,
-            chain: target.chain,
-            context: "CHECKOUT_SESSION_CREATE",
-            result: check,
+            payerAddress: body.payer_address.trim(),
+            chain: inferredPayerChain,
+            orderAmountMicroUsd: amountUsdMicro,
           });
-          const status = check.sanctioned ? 403 : !check.oracleAvailable ? 503 : 400;
-          return c.json(
-            {
-              error: {
-                code: check.sanctioned
-                  ? "compliance_screening_rejected"
-                  : !check.oracleAvailable
-                    ? "ofac_oracle_unavailable"
-                    : "invalid_wallet_address",
-                message: check.sanctioned
-                  ? "Checkout session blocked by sanctions or KYT compliance screening."
-                  : !check.oracleAvailable
-                    ? "Compliance screening oracle temporarily unavailable (fail-closed)."
-                    : (check.error ?? "Invalid wallet address"),
+          if (createRadar.action === "BLOCK") {
+            return {
+              status: 403,
+              body: {
+                error: {
+                  code: createRadar.ruleTriggered?.toLowerCase() ?? "aml_radar_blocked",
+                  rule_triggered: createRadar.ruleTriggered,
+                  message:
+                    createRadar.reason ??
+                    "Checkout session blocked by Zerohold AML Radar.",
+                },
               },
-            },
-            status,
-          );
+            };
+          }
         }
-        verifiedScreenings.push({ chain: target.chain, result: check });
+
+        const isTestMerchant =
+          merchant.api_key_prefix.startsWith("zh_mk_test_") || merchant.id === DEMO_MERCHANT_ID;
+        const sessionPrefix = isTestMerchant ? "zh_cs_test_" : "zh_cs_live_";
+        const sessionId = `${sessionPrefix}${crypto.randomBytes(12).toString("hex")}`;
+        const sessionBytes32 = computeSessionBytes32(sessionId);
+
+        const inserted = await db.query<{
+          id: string;
+          status: string;
+          expires_at: string;
+          created_at: string;
+        }>(
+          `INSERT INTO checkout_sessions (
+             id, session_bytes32, merchant_id, client_reference_id, customer_email, description,
+             amount_usd_micro, presentment_currency, presentment_amount_minor, fx_rate_micro_usd,
+             tax_amount_micro_usd, invoice_number,
+             status, required_confirmations,
+             success_url, cancel_url, metadata_json,
+             expires_at, grace_expires_at
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6,
+             $7::bigint, $8, $9::bigint, $10::bigint,
+             $11::bigint, $12,
+             'OPEN', 3,
+             $13, $14, $15::jsonb,
+             NOW() + INTERVAL '30 minutes',
+             NOW() + INTERVAL '60 minutes'
+           )
+           RETURNING id, status::text, expires_at::text, created_at::text`,
+          [
+            sessionId,
+            sessionBytes32,
+            merchant.id,
+            body.client_reference_id ?? null,
+            body.customer_email ?? null,
+            body.description ?? null,
+            amountUsdMicro.toString(),
+            presQuote.currency,
+            presQuote.presentmentAmountMinor.toString(),
+            presQuote.fxRateMicroUsd.toString(),
+            taxMicroUsd.toString(),
+            cleanInvoiceNumber,
+            safeSuccessUrl,
+            safeCancelUrl,
+            JSON.stringify(body.metadata ?? {}),
+          ],
+        );
+
+        const row = inserted.rows[0]!;
+        for (const item of verifiedScreenings) {
+          await recordComplianceScreening(db, {
+            merchantId: merchant.id,
+            sessionId: row.id,
+            chain: item.chain,
+            context: "CHECKOUT_SESSION_CREATE",
+            result: item.result,
+          });
+        }
+
+        const effectiveMode = resolveFeeRoutingMode(
+          options?.feeRoutingMode ?? merchant.fee_routing_mode,
+        );
+        const effectiveFeeBps = resolveEffectiveFeeBps(merchant.fee_bps, effectiveMode);
+
+        return {
+          status: 201,
+          body: {
+            id: row.id,
+            object: "checkout.session",
+            url: `${checkoutBaseUrl}/c/${row.id}`,
+            status: row.status,
+            presentment_currency: presQuote.currency,
+            presentment_amount_minor: presQuote.presentmentAmountMinor.toString(),
+            presentment_display: presQuote.presentmentFormatted,
+            fx_rate_micro_usd: presQuote.fxRateMicroUsd.toString(),
+            tax_usd: formatMicroUsd(taxMicroUsd, 2),
+            invoice_number: cleanInvoiceNumber,
+            amount_usd: formatMicroUsd(amountUsdMicro, 2),
+            amount_usd_micro: amountUsdMicro.toString(),
+            fee_routing_mode: effectiveMode,
+            fee_bps: effectiveFeeBps,
+            client_reference_id: body.client_reference_id ?? null,
+            customer_email: body.customer_email ?? null,
+            description: body.description ?? null,
+            locked_chain: null,
+            locked_token: null,
+            rail: null,
+            expected_raw_amount: null,
+            paid_raw_amount: "0",
+            confirmations: 0,
+            required_confirmations: 3,
+            success_url: safeSuccessUrl,
+            cancel_url: safeCancelUrl,
+            metadata: body.metadata ?? {},
+            expires_at: row.expires_at,
+            created_at: row.created_at,
+          },
+        };
+      } catch (err: unknown) {
+        return {
+          status: 400,
+          body: { error: { message: err instanceof Error ? err.message : String(err) } },
+        };
       }
-
-      const isTestMerchant =
-        merchant.api_key_prefix.startsWith("zh_mk_test_") || merchant.id === DEMO_MERCHANT_ID;
-      const sessionPrefix = isTestMerchant ? "zh_cs_test_" : "zh_cs_live_";
-      const sessionId = `${sessionPrefix}${crypto.randomBytes(12).toString("hex")}`;
-      const sessionBytes32 = computeSessionBytes32(sessionId);
-
-      const inserted = await db.query<{
-        id: string;
-        status: string;
-        expires_at: string;
-        created_at: string;
-      }>(
-        `INSERT INTO checkout_sessions (
-           id, session_bytes32, merchant_id, client_reference_id, customer_email, description,
-           amount_usd_micro, status, required_confirmations,
-           success_url, cancel_url, metadata_json,
-           expires_at, grace_expires_at
-         ) VALUES (
-           $1, $2, $3, $4, $5, $6,
-           $7::bigint, 'OPEN', 3,
-           $8, $9, $10::jsonb,
-           NOW() + INTERVAL '30 minutes',
-           NOW() + INTERVAL '60 minutes'
-         )
-         RETURNING id, status::text, expires_at::text, created_at::text`,
-        [
-          sessionId,
-          sessionBytes32,
-          merchant.id,
-          body.client_reference_id ?? null,
-          body.customer_email ?? null,
-          body.description ?? null,
-          amountUsdMicro.toString(),
-          safeSuccessUrl,
-          safeCancelUrl,
-          JSON.stringify(body.metadata ?? {}),
-        ],
-      );
-
-      const row = inserted.rows[0]!;
-      for (const item of verifiedScreenings) {
-        await recordComplianceScreening(db, {
-          merchantId: merchant.id,
-          sessionId: row.id,
-          chain: item.chain,
-          context: "CHECKOUT_SESSION_CREATE",
-          result: item.result,
-        });
-      }
-
-      const effectiveMode = resolveFeeRoutingMode(
-        options?.feeRoutingMode ?? merchant.fee_routing_mode,
-      );
-      const effectiveFeeBps = resolveEffectiveFeeBps(merchant.fee_bps, effectiveMode);
-
-      return c.json(
-        {
-          id: row.id,
-          object: "checkout.session",
-          url: `${checkoutBaseUrl}/c/${row.id}`,
-          status: row.status,
-          amount_usd: formatMicroUsd(amountUsdMicro, 2),
-          amount_usd_micro: amountUsdMicro.toString(),
-          fee_routing_mode: effectiveMode,
-          fee_bps: effectiveFeeBps,
-          client_reference_id: body.client_reference_id ?? null,
-          customer_email: body.customer_email ?? null,
-          description: body.description ?? null,
-          locked_chain: null,
-          locked_token: null,
-          rail: null,
-          expected_raw_amount: null,
-          paid_raw_amount: "0",
-          confirmations: 0,
-          required_confirmations: 3,
-          success_url: safeSuccessUrl,
-          cancel_url: safeCancelUrl,
-          metadata: body.metadata ?? {},
-          expires_at: row.expires_at,
-          created_at: row.created_at,
-        },
-        201,
-      );
-    } catch (err: unknown) {
-      return c.json({ error: { message: err instanceof Error ? err.message : String(err) } }, 400);
-    }
+    });
   });
 
   // Sandbox-only preset demo session launcher for interactive homepage & /demo/saas-billing showcase
@@ -1617,6 +2556,9 @@ export function createApiApp(
       customer_email: string | null;
       description: string | null;
       amount_usd_micro: string;
+      presentment_currency: string;
+      presentment_amount_minor: string | null;
+      invoice_number: string | null;
       locked_chain: string | null;
       locked_token: string | null;
       merchant_recipient_address: string | null;
@@ -1635,7 +2577,10 @@ export function createApiApp(
       decimals: number | null;
     }>(
       `SELECT cs.id, cs.client_reference_id, cs.customer_email, cs.description,
-              cs.amount_usd_micro::text, cs.locked_chain::text, cs.locked_token,
+              cs.amount_usd_micro::text,
+              COALESCE(cs.presentment_currency, 'USD') AS presentment_currency,
+              cs.presentment_amount_minor::text, cs.invoice_number,
+              cs.locked_chain::text, cs.locked_token,
               cs.merchant_recipient_address, cs.rail::text,
               cs.expected_raw_amount::text, cs.fee_raw_amount::text, cs.paid_raw_amount::text,
               cs.status::text, cs.confirmations, cs.required_confirmations,
@@ -1656,33 +2601,53 @@ export function createApiApp(
       params,
     );
 
-    const allPaidRes = await db.query<{
-      amount_usd_micro: string;
-      locked_chain: string | null;
-      rail: string | null;
+    // v3 O(log N) SQL-Aggregated Dashboard KPIs (eliminates OOM full-table JS scans on multi-million order merchants)
+    const aggSummaryRes = await db.query<{
+      gross_micro: string;
+      paid_count: string;
+      all_count: string;
     }>(
-      `SELECT amount_usd_micro::text, locked_chain::text, rail::text
+      `SELECT COALESCE(SUM(CASE WHEN status = 'PAID' THEN amount_usd_micro ELSE 0 END), 0)::text AS gross_micro,
+              COUNT(*) FILTER (WHERE status = 'PAID')::text AS paid_count,
+              COUNT(*)::text AS all_count
        FROM checkout_sessions
-       WHERE merchant_id = $1 AND status = 'PAID'`,
+       WHERE merchant_id = $1`,
+      [merchant.id],
+    );
+    const chainAggRes = await db.query<{ chain: string; volume_micro: string }>(
+      `SELECT COALESCE(locked_chain::text, 'base') AS chain,
+              COALESCE(SUM(amount_usd_micro), 0)::text AS volume_micro
+       FROM checkout_sessions
+       WHERE merchant_id = $1 AND status = 'PAID'
+       GROUP BY COALESCE(locked_chain::text, 'base')`,
+      [merchant.id],
+    );
+    const railAggRes = await db.query<{ rail: string; cnt: string }>(
+      `SELECT rail::text AS rail, COUNT(*)::text AS cnt
+       FROM checkout_sessions
+       WHERE merchant_id = $1 AND status = 'PAID' AND rail IS NOT NULL
+       GROUP BY rail`,
+      [merchant.id],
+    );
+    const linksCountRes = await db.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt FROM payment_links WHERE merchant_id = $1 AND active = TRUE`,
       [merchant.id],
     );
 
-    let grossMicro = 0n;
+    const grossMicro = BigInt(aggSummaryRes.rows[0]?.gross_micro ?? "0");
+    const paidCountNum = Number(aggSummaryRes.rows[0]?.paid_count ?? "0");
+    const allCountNum = Number(aggSummaryRes.rows[0]?.all_count ?? "0");
     const chainTotals: Record<string, bigint> = {};
+    for (const row of chainAggRes.rows) {
+      chainTotals[row.chain] = BigInt(row.volume_micro);
+    }
     const railTotals: Record<string, number> = {
       ROUTER_CONTRACT: 0,
       DIRECT_TRANSFER: 0,
       SOLANA_ATOMIC: 0,
     };
-
-    for (const r of allPaidRes.rows) {
-      const amt = BigInt(r.amount_usd_micro);
-      grossMicro += amt;
-      const ck = r.locked_chain ?? "base";
-      chainTotals[ck] = (chainTotals[ck] ?? 0n) + amt;
-      if (r.rail) {
-        railTotals[r.rail] = (railTotals[r.rail] ?? 0) + 1;
-      }
+    for (const row of railAggRes.rows) {
+      railTotals[row.rail] = Number(row.cnt);
     }
 
     const effectiveFeeBps = resolveEffectiveFeeBps(
@@ -1693,7 +2658,7 @@ export function createApiApp(
     const netMerchantMicro = grossMicro - totalFeeMicro;
     // Compare vs legacy card processor rail (2.9% + $0.30 per tx)
     const legacyCardFeeMicro =
-      (grossMicro * 290n) / 10_000n + BigInt(allPaidRes.rows.length) * 300_000n;
+      (grossMicro * 290n) / 10_000n + BigInt(paidCountNum) * 300_000n;
     const savedVsLegacyMicro =
       legacyCardFeeMicro > totalFeeMicro ? legacyCardFeeMicro - totalFeeMicro : 0n;
 
@@ -1703,8 +2668,10 @@ export function createApiApp(
         net_merchant_volume_usd: formatMicroUsd(netMerchantMicro, 2),
         routing_fees_usd: formatMicroUsd(totalFeeMicro, 2),
         saved_vs_cards_usd: formatMicroUsd(savedVsLegacyMicro, 2),
-        paid_count: allPaidRes.rows.length,
-        total_count: sessionsRes.rows.length,
+        paid_count: paidCountNum,
+        total_count: allCountNum,
+        conversion_rate_pct: allCountNum > 0 ? Math.round((paidCountNum / allCountNum) * 1000) / 10 : 0,
+        active_payment_links: Number(linksCountRes.rows[0]?.cnt ?? "0"),
         chain_breakdown: Object.entries(chainTotals).map(([chain, micro]) => ({
           chain,
           volume_usd: formatMicroUsd(micro, 2),
@@ -1714,9 +2681,16 @@ export function createApiApp(
       },
       sessions: sessionsRes.rows.map((s) => {
         const decimals = s.decimals ?? 6;
+        const presCurrency = s.presentment_currency || "USD";
+        const presDisplay = s.presentment_amount_minor
+          ? formatPresentmentMinor(BigInt(s.presentment_amount_minor), presCurrency)
+          : `$${formatMicroUsd(BigInt(s.amount_usd_micro), 2)} USD`;
         return {
           ...s,
           url: `${checkoutBaseUrl}/c/${s.id}`,
+          presentment_currency: presCurrency,
+          presentment_display: presDisplay,
+          receipt_available: s.status === "PAID",
           amount_usd: formatMicroUsd(BigInt(s.amount_usd_micro), 2),
           expected_display_amount: s.expected_raw_amount
             ? formatTokenRaw(BigInt(s.expected_raw_amount), decimals, 2, 4)
@@ -1815,6 +2789,11 @@ export function createApiApp(
       customer_email: string | null;
       description: string | null;
       amount_usd_micro: string;
+      presentment_currency: string | null;
+      presentment_amount_minor: string | null;
+      fx_rate_micro_usd: string | null;
+      tax_amount_micro_usd: string | null;
+      invoice_number: string | null;
       locked_chain: string | null;
       locked_token: string | null;
       merchant_recipient_address: string | null;
@@ -1913,6 +2892,12 @@ export function createApiApp(
           : PLATFORM_EVM_FEE_WALLET
         : null;
 
+    const presCurrency = s.presentment_currency ?? "USD";
+    const presDisplay = s.presentment_amount_minor
+      ? formatPresentmentMinor(BigInt(s.presentment_amount_minor), presCurrency)
+      : `$${formatMicroUsd(amountMicro, 2)} USD`;
+    const taxMicro = BigInt(s.tax_amount_micro_usd ?? "0");
+
     return c.json({
       id: s.id,
       object: "checkout.session",
@@ -1928,6 +2913,13 @@ export function createApiApp(
         rail_b_enabled: railBAllowed.allowed,
       },
       status: s.status,
+      presentment_currency: presCurrency,
+      presentment_amount_minor: s.presentment_amount_minor ?? null,
+      presentment_display: presDisplay,
+      fx_rate_micro_usd: s.fx_rate_micro_usd ?? "1000000",
+      tax_usd: formatMicroUsd(taxMicro, 2),
+      invoice_number: s.invoice_number ?? null,
+      receipt_available: s.status === "PAID",
       amount_usd: formatMicroUsd(amountMicro, 2),
       amount_usd_micro: s.amount_usd_micro,
       fee_usd: formatMicroUsd(feeMicro, 4),
@@ -1963,6 +2955,394 @@ export function createApiApp(
     });
   });
 
+  /**
+   * v3 Tamper-Evident Cryptographic Settlement Receipt & Tax Invoice Endpoint (/v1/checkout/sessions/:id/receipt)
+   */
+  app.get("/v1/checkout/sessions/:id/receipt", async (c) => {
+    const id = c.req.param("id");
+    const res = await db.query<{
+      id: string;
+      merchant_id: string;
+      merchant_name: string;
+      webhook_secret_encrypted: string;
+      fee_bps: number;
+      fee_routing_mode: string;
+      customer_email: string | null;
+      description: string | null;
+      amount_usd_micro: string;
+      presentment_currency: string | null;
+      presentment_amount_minor: string | null;
+      fx_rate_micro_usd: string | null;
+      tax_amount_micro_usd: string | null;
+      invoice_number: string | null;
+      locked_chain: string | null;
+      locked_token: string | null;
+      merchant_recipient_address: string | null;
+      rail: string | null;
+      expected_raw_amount: string | null;
+      paid_raw_amount: string;
+      status: string;
+      confirmations: number;
+      required_confirmations: number;
+      paid_at: string | null;
+    }>(
+      `SELECT cs.id, cs.merchant_id, m.name AS merchant_name, m.webhook_secret_encrypted,
+              m.fee_bps, COALESCE(m.fee_routing_mode, 'SAAS_DIRECT') AS fee_routing_mode,
+              cs.customer_email, cs.description, cs.amount_usd_micro::text,
+              cs.presentment_currency, cs.presentment_amount_minor::text,
+              cs.fx_rate_micro_usd::text, cs.tax_amount_micro_usd::text, cs.invoice_number,
+              cs.locked_chain::text, cs.locked_token, cs.merchant_recipient_address,
+              cs.rail::text, cs.expected_raw_amount::text, cs.paid_raw_amount::text,
+              cs.status::text, cs.confirmations, cs.required_confirmations, cs.paid_at::text
+       FROM checkout_sessions cs
+       JOIN merchants m ON m.id = cs.merchant_id
+       WHERE cs.id = $1`,
+      [id],
+    );
+
+    const s = res.rows[0];
+    if (!s) return c.json({ error: { message: "Checkout session not found" } }, 404);
+    if (s.status !== "PAID") {
+      return c.json(
+        {
+          error: {
+            code: "receipt_not_finalized",
+            message: `Cryptographic settlement receipt is issued only after on-chain finality (current status: ${s.status}).`,
+          },
+        },
+        409,
+      );
+    }
+
+    const txRes = await db.query<{ tx_hash: string; payer_address: string }>(
+      `SELECT tx_hash, payer_address
+       FROM onchain_payments
+       WHERE session_id = $1 AND orphaned = FALSE
+       ORDER BY block_number DESC
+       LIMIT 1`,
+      [id],
+    );
+    const tokRes = await db.query<{ decimals: number }>(
+      `SELECT decimals FROM supported_tokens WHERE chain = $1::chain_id AND symbol = $2`,
+      [s.locked_chain ?? "base", s.locked_token ?? "USDC"],
+    );
+    const decimals = tokRes.rows[0]?.decimals ?? 6;
+
+    const effectiveMode = resolveFeeRoutingMode(
+      options?.feeRoutingMode ?? s.fee_routing_mode,
+    );
+    const effectiveFeeBps = resolveEffectiveFeeBps(s.fee_bps, effectiveMode);
+    const amountMicro = BigInt(s.amount_usd_micro);
+    const feeMicro = (amountMicro * BigInt(effectiveFeeBps)) / 10_000n;
+    const netMicro = amountMicro - feeMicro;
+    const presCurrency = s.presentment_currency ?? "USD";
+    const presDisplay = s.presentment_amount_minor
+      ? formatPresentmentMinor(BigInt(s.presentment_amount_minor), presCurrency)
+      : `$${formatMicroUsd(amountMicro, 2)} USD`;
+
+    const signingSecret = decryptSecret(s.webhook_secret_encrypted);
+    const settledRaw = BigInt(s.paid_raw_amount !== "0" ? s.paid_raw_amount : (s.expected_raw_amount ?? "0"));
+    const settledTokenStr =
+      settledRaw > 0n
+        ? `${formatTokenRaw(settledRaw, decimals, 2, 4)} ${s.locked_token ?? "USDC"}`
+        : `${formatMicroUsd(amountMicro, 2)} ${s.locked_token ?? "USDC"}`;
+
+    const receipt = buildCryptographicSettlementReceipt(
+      {
+        sessionId: s.id,
+        invoiceNumber: s.invoice_number,
+        merchantId: s.merchant_id,
+        merchantName: s.merchant_name,
+        merchantRecipientAddress: s.merchant_recipient_address ?? "direct_bound_wallet",
+        payerAddress: txRes.rows[0]?.payer_address ?? null,
+        customerEmail: s.customer_email,
+        description: s.description,
+        chain: s.locked_chain ?? "base",
+        token: s.locked_token ?? "USDC",
+        rail: s.rail ?? "ROUTER_CONTRACT",
+        txHash: txRes.rows[0]?.tx_hash ?? "0x0",
+        confirmations: s.confirmations,
+        requiredConfirmations: s.required_confirmations,
+        presentmentCurrency: presCurrency,
+        presentmentDisplay: presDisplay,
+        fxRateMicroUsd: s.fx_rate_micro_usd ?? "1000000",
+        settledUsd: formatMicroUsd(amountMicro, 2),
+        taxUsd: formatMicroUsd(BigInt(s.tax_amount_micro_usd ?? "0"), 2),
+        feeRoutingMode: effectiveMode,
+        feeUsd: formatMicroUsd(feeMicro, 4),
+        netMerchantUsd: formatMicroUsd(netMicro, 4),
+        settledTokenAmount: settledTokenStr,
+        paidAt: s.paid_at ?? new Date().toISOString(),
+      },
+      signingSecret,
+    );
+
+    return c.json({
+      receipt,
+      verified: verifyCryptographicSettlementReceipt(receipt, signingSecret),
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 3B. Reusable Global Multi-Buyer Payment Links (/v1/payment-links)
+  // ---------------------------------------------------------------------------
+  app.post("/v1/payment-links", async (c) => {
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized secret key" } }, 401);
+
+    const rawBodyText = await c.req.text();
+    let body: {
+      title?: string;
+      description?: string;
+      amount?: string | number;
+      amount_usd?: string | number;
+      currency?: string;
+      success_url?: string;
+      cancel_url?: string;
+    };
+    try {
+      body = (rawBodyText ? JSON.parse(rawBodyText) : {}) as typeof body;
+    } catch {
+      return c.json({ error: { message: "Invalid JSON request body" } }, 400);
+    }
+
+    const rawAmt = body.amount ?? body.amount_usd;
+    if (!body.title || rawAmt === undefined || !body.success_url || !body.cancel_url) {
+      return c.json(
+        { error: { message: "title, amount (or amount_usd), success_url, and cancel_url are required" } },
+        400,
+      );
+    }
+
+    return executeIdempotentJson(c, merchant.id, rawBodyText, async () => {
+      try {
+        const safeSuccessUrl = assertSafeRedirectUrl(body.success_url!, "success_url");
+        const safeCancelUrl = assertSafeRedirectUrl(body.cancel_url!, "cancel_url");
+        const quote = resolvePresentmentQuote({
+          amount: rawAmt,
+          currency: body.currency ?? "USD",
+        });
+
+        const isTestMerchant =
+          merchant.api_key_prefix.startsWith("zh_mk_test_") || merchant.id === DEMO_MERCHANT_ID;
+        const linkPrefix = isTestMerchant ? "zh_pl_test_" : "zh_pl_live_";
+        const linkId = `${linkPrefix}${crypto.randomBytes(10).toString("hex")}`;
+
+        const inserted = await db.query<{ created_at: string }>(
+          `INSERT INTO payment_links (
+             id, merchant_id, title, description, presentment_currency,
+             presentment_amount_minor, amount_usd_micro, fx_rate_micro_usd,
+             success_url, cancel_url
+           ) VALUES ($1, $2, $3, $4, $5, $6::bigint, $7::bigint, $8::bigint, $9, $10)
+           RETURNING created_at::text`,
+          [
+            linkId,
+            merchant.id,
+            body.title!.trim(),
+            body.description?.trim() || null,
+            quote.currency,
+            quote.presentmentAmountMinor.toString(),
+            quote.amountUsdMicro.toString(),
+            quote.fxRateMicroUsd.toString(),
+            safeSuccessUrl,
+            safeCancelUrl,
+          ],
+        );
+
+        return {
+          status: 201,
+          body: {
+            id: linkId,
+            object: "payment_link",
+            url: `${checkoutBaseUrl}/p/${linkId}`,
+            title: body.title!.trim(),
+            description: body.description?.trim() || null,
+            presentment_currency: quote.currency,
+            presentment_amount_minor: quote.presentmentAmountMinor.toString(),
+            presentment_display: quote.presentmentFormatted,
+            amount_usd: quote.amountUsdFormatted,
+            active: true,
+            total_sessions_created: 0,
+            created_at: inserted.rows[0]!.created_at,
+          },
+        };
+      } catch (err: unknown) {
+        return {
+          status: 400,
+          body: { error: { message: err instanceof Error ? err.message : String(err) } },
+        };
+      }
+    });
+  });
+
+  app.get("/v1/payment-links", async (c) => {
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    const res = await db.query<{
+      id: string;
+      title: string;
+      description: string | null;
+      presentment_currency: string;
+      presentment_amount_minor: string;
+      amount_usd_micro: string;
+      active: boolean;
+      total_sessions_created: number;
+      created_at: string;
+    }>(
+      `SELECT id, title, description, presentment_currency,
+              presentment_amount_minor::text, amount_usd_micro::text,
+              active, total_sessions_created, created_at::text
+       FROM payment_links
+       WHERE merchant_id = $1
+       ORDER BY created_at DESC
+       LIMIT 50`,
+      [merchant.id],
+    );
+
+    return c.json({
+      payment_links: res.rows.map((r) => ({
+        id: r.id,
+        object: "payment_link",
+        url: `${checkoutBaseUrl}/p/${r.id}`,
+        title: r.title,
+        description: r.description,
+        presentment_currency: r.presentment_currency,
+        presentment_amount_minor: r.presentment_amount_minor,
+        presentment_display: formatPresentmentMinor(
+          BigInt(r.presentment_amount_minor),
+          r.presentment_currency,
+        ),
+        amount_usd: formatMicroUsd(BigInt(r.amount_usd_micro), 2),
+        active: r.active,
+        total_sessions_created: r.total_sessions_created,
+        created_at: r.created_at,
+      })),
+    });
+  });
+
+  app.get("/v1/payment-links/:id", async (c) => {
+    const id = c.req.param("id");
+    const res = await db.query<{
+      id: string;
+      merchant_name: string;
+      title: string;
+      description: string | null;
+      presentment_currency: string;
+      presentment_amount_minor: string;
+      amount_usd_micro: string;
+      active: boolean;
+    }>(
+      `SELECT pl.id, m.name AS merchant_name, pl.title, pl.description,
+              pl.presentment_currency, pl.presentment_amount_minor::text,
+              pl.amount_usd_micro::text, pl.active
+       FROM payment_links pl
+       JOIN merchants m ON m.id = pl.merchant_id
+       WHERE pl.id = $1`,
+      [id],
+    );
+    const r = res.rows[0];
+    if (!r || !r.active) {
+      return c.json({ error: { message: "Payment link not found or inactive" } }, 404);
+    }
+    return c.json({
+      id: r.id,
+      object: "payment_link",
+      merchant_name: r.merchant_name,
+      title: r.title,
+      description: r.description,
+      presentment_currency: r.presentment_currency,
+      presentment_display: formatPresentmentMinor(
+        BigInt(r.presentment_amount_minor),
+        r.presentment_currency,
+      ),
+      amount_usd: formatMicroUsd(BigInt(r.amount_usd_micro), 2),
+      active: r.active,
+    });
+  });
+
+  app.post("/v1/payment-links/:id/sessions", async (c) => {
+    if (!checkRateLimit(c, "payment_link_spawn", 30, 60_000)) {
+      return c.json({ error: { message: "Too many checkout launches. Please retry shortly." } }, 429);
+    }
+    const id = c.req.param("id");
+    const body = (await c.req.json().catch(() => ({}))) as { customer_email?: string };
+
+    const plRes = await db.query<{
+      id: string;
+      merchant_id: string;
+      api_key_prefix: string;
+      title: string;
+      description: string | null;
+      presentment_currency: string;
+      presentment_amount_minor: string;
+      amount_usd_micro: string;
+      fx_rate_micro_usd: string;
+      success_url: string;
+      cancel_url: string;
+      active: boolean;
+    }>(
+      `SELECT pl.id, pl.merchant_id, m.api_key_prefix, pl.title, pl.description,
+              pl.presentment_currency, pl.presentment_amount_minor::text,
+              pl.amount_usd_micro::text, pl.fx_rate_micro_usd::text,
+              pl.success_url, pl.cancel_url, pl.active
+       FROM payment_links pl
+       JOIN merchants m ON m.id = pl.merchant_id
+       WHERE pl.id = $1`,
+      [id],
+    );
+    const pl = plRes.rows[0];
+    if (!pl || !pl.active) {
+      return c.json({ error: { message: "Payment link not found or inactive" } }, 404);
+    }
+
+    const isTest =
+      pl.api_key_prefix.startsWith("zh_mk_test_") || pl.merchant_id === DEMO_MERCHANT_ID;
+    const sessionId = `${isTest ? "zh_cs_test_" : "zh_cs_live_"}${crypto.randomBytes(12).toString("hex")}`;
+    const sessionBytes32 = computeSessionBytes32(sessionId);
+
+    await db.query(
+      `INSERT INTO checkout_sessions (
+         id, session_bytes32, merchant_id, customer_email, description,
+         amount_usd_micro, presentment_currency, presentment_amount_minor, fx_rate_micro_usd,
+         payment_link_id, status, required_confirmations,
+         success_url, cancel_url, expires_at, grace_expires_at
+       ) VALUES (
+         $1, $2, $3, $4, $5,
+         $6::bigint, $7, $8::bigint, $9::bigint,
+         $10, 'OPEN', 3,
+         $11, $12, NOW() + INTERVAL '30 minutes', NOW() + INTERVAL '60 minutes'
+       )`,
+      [
+        sessionId,
+        sessionBytes32,
+        pl.merchant_id,
+        body.customer_email?.trim() || null,
+        pl.description ? `${pl.title} — ${pl.description}` : pl.title,
+        pl.amount_usd_micro,
+        pl.presentment_currency,
+        pl.presentment_amount_minor,
+        pl.fx_rate_micro_usd,
+        pl.id,
+        pl.success_url,
+        pl.cancel_url,
+      ],
+    );
+
+    await db.query(
+      `UPDATE payment_links SET total_sessions_created = total_sessions_created + 1 WHERE id = $1`,
+      [pl.id],
+    );
+
+    return c.json(
+      {
+        session_id: sessionId,
+        checkout_url: `${checkoutBaseUrl}/c/${sessionId}`,
+      },
+      201,
+    );
+  });
+
   // Lock Rail A: EIP-712 Signed Router Quote (EVM) or Zero-Contract 2-Leg Atomic Tx (Solana)
   app.post("/v1/checkout/sessions/:id/quote-router", async (c) => {
     if (!checkRateLimit(c, "quote_router", 30, 60_000)) {
@@ -1976,12 +3356,15 @@ export function createApiApp(
       recent_blockhash?: string;
       use_live_blockhash?: boolean;
       source_chain?: string;
+      origin_token?: string;
     };
 
     const res = await db.query<{
       id: string;
       merchant_id: string;
       amount_usd_micro: string;
+      presentment_currency: string | null;
+      presentment_amount_minor: string | null;
       status: string;
       is_expired: boolean;
       fee_bps: number;
@@ -1992,7 +3375,9 @@ export function createApiApp(
       supports_eip2612: boolean;
       required_confirmations: number;
     }>(
-      `SELECT cs.id, cs.merchant_id, cs.amount_usd_micro::text, cs.status::text,
+      `SELECT cs.id, cs.merchant_id, cs.amount_usd_micro::text,
+              cs.presentment_currency, cs.presentment_amount_minor::text,
+              cs.status::text,
               (cs.expires_at <= NOW()) AS is_expired,
               m.fee_bps, COALESCE(m.fee_routing_mode, 'SAAS_DIRECT') AS fee_routing_mode,
               mw.address AS wallet_address,
@@ -2077,6 +3462,40 @@ export function createApiApp(
           400,
         );
       }
+
+      const quoteRadar = await evaluateAmlBehavioralRadar(db, {
+        merchantId: row.merchant_id,
+        sessionId: id,
+        payerAddress: body.payer_address,
+        chain: body.chain,
+        orderAmountMicroUsd: BigInt(row.amount_usd_micro),
+      });
+      if (quoteRadar.action === "BLOCK") {
+        return c.json(
+          {
+            error: {
+              code: quoteRadar.ruleTriggered?.toLowerCase() ?? "aml_radar_blocked",
+              rule_triggered: quoteRadar.ruleTriggered,
+              message: quoteRadar.reason ?? "Wallet rejected by Zerohold AML Radar.",
+            },
+          },
+          403,
+        );
+      }
+      if (quoteRadar.action === "COMPLIANCE_HOLD") {
+        return c.json(
+          {
+            error: {
+              code: "aml_velocity_hold_triggered",
+              rule_triggered: quoteRadar.ruleTriggered,
+              message:
+                quoteRadar.reason ??
+                "AML behavioral velocity or anti-structuring threshold exceeded.",
+            },
+          },
+          403,
+        );
+      }
     }
 
     const effectiveMode = resolveFeeRoutingMode(
@@ -2084,9 +3503,17 @@ export function createApiApp(
     );
     const effectiveFeeBps = resolveEffectiveFeeBps(row.fee_bps, effectiveMode);
 
-    const totalRaw = microUsdToTokenRaw(BigInt(row.amount_usd_micro), row.decimals);
-    const feeRaw = computeRoutingFeeRaw(totalRaw, effectiveFeeBps);
-    const merchantNetRaw = totalRaw - feeRaw;
+    const settlement = computeTokenSettlementAmounts({
+      amountUsdMicro: BigInt(row.amount_usd_micro),
+      presentmentCurrency: row.presentment_currency,
+      presentmentAmountMinor: row.presentment_amount_minor,
+      tokenSymbol: body.token_symbol,
+      tokenDecimals: row.decimals,
+      feeBps: effectiveFeeBps,
+    });
+    const totalRaw = settlement.totalRaw;
+    const feeRaw = settlement.feeRaw;
+    const merchantNetRaw = settlement.merchantNetRaw;
 
     if (body.chain === "solana") {
       const refPubkey = generateSolanaReferencePubkey();
@@ -2143,6 +3570,11 @@ export function createApiApp(
       });
 
       await db.query(
+        `DELETE FROM intent_settlements WHERE session_id = $1 AND status = 'QUOTED'`,
+        [id],
+      );
+
+      await db.query(
         `UPDATE checkout_sessions
          SET locked_chain = 'solana',
              locked_token = $1,
@@ -2152,7 +3584,8 @@ export function createApiApp(
              expected_raw_amount = $3::numeric,
              fee_raw_amount = $4::numeric,
              solana_reference_pubkey = $5,
-             required_confirmations = $6
+             required_confirmations = $6,
+             cross_chain_origin = NULL
          WHERE id = $7 AND status = 'OPEN'`,
         [
           body.token_symbol,
@@ -2174,6 +3607,7 @@ export function createApiApp(
         token_symbol: body.token_symbol,
         token_mint: row.token_address,
         decimals: row.decimals,
+        native_fx_parity: settlement.nativeParityApplied,
         merchant_wallet: row.wallet_address,
         platform_fee_wallet: feeRaw > 0n ? PLATFORM_SOLANA_FEE_WALLET : null,
         total_raw_amount: totalRaw.toString(),
@@ -2202,6 +3636,9 @@ export function createApiApp(
       deadlineUnix,
     });
 
+    const cleanSourceChain = body.source_chain?.trim() || null;
+    const isCrossChainIntent = Boolean(cleanSourceChain && cleanSourceChain !== body.chain);
+
     await db.query(
       `UPDATE checkout_sessions
        SET locked_chain = $1::chain_id,
@@ -2221,24 +3658,74 @@ export function createApiApp(
         totalRaw.toString(),
         feeRaw.toString(),
         row.required_confirmations,
-        body.source_chain ?? null,
+        isCrossChainIntent ? cleanSourceChain : null,
         id,
       ],
     );
 
-    const crossChainRelay =
-      body.source_chain && body.source_chain !== body.chain
-        ? {
-            enabled: true,
-            provider: "Relay / Across Intent Solver",
-            origin_asset: body.source_chain,
-            destination_chain: body.chain,
-            destination_token: body.token_symbol,
-            estimated_fill_seconds: 9,
-            bridge_slippage_bps: 4,
-            route_note: `Non-custodial solver swaps ${body.source_chain} -> ${body.chain.toUpperCase()} ${body.token_symbol} and atomically calls ZeroholdRouter.payOrder()`,
-          }
-        : null;
+    await db.query(
+      `DELETE FROM intent_settlements WHERE session_id = $1 AND status = 'QUOTED'`,
+      [id],
+    );
+
+    let crossChainRelay: CrossChainIntentQuote | null = null;
+    if (isCrossChainIntent && cleanSourceChain) {
+      crossChainRelay = buildCrossChainIntentQuote({
+        sessionId: id,
+        originChain: cleanSourceChain,
+        originToken: body.origin_token,
+        destinationChain: body.chain,
+        destinationChainId: numericChainId,
+        destinationTokenSymbol: body.token_symbol,
+        destinationTokenAddress: row.token_address,
+        destinationDecimals: row.decimals,
+        routerAddress,
+        merchantAddress: row.wallet_address,
+        totalRawAmount: totalRaw,
+        feeRawAmount: feeRaw,
+        quoteDeadlineUnix: deadlineUnix,
+        quoteSignature: signed.signature,
+      });
+
+      const fillDeadlineIso = new Date(crossChainRelay.fill_deadline_unix * 1000).toISOString();
+      await db.query(
+        `INSERT INTO intent_settlements (
+           id, session_id, merchant_id,
+           origin_chain, origin_token, origin_input_raw,
+           destination_chain, destination_token, expected_output_raw,
+           spoke_pool_address, erc7683_order_hash, target_router_calldata,
+           solver_provider, status, fill_deadline
+         ) VALUES (
+           $1, $2, $3,
+           $4, $5, $6::numeric,
+           $7::chain_id, $8, $9::numeric,
+           $10, $11, $12,
+           $13, 'QUOTED', $14::timestamptz
+         )
+         ON CONFLICT (erc7683_order_hash) DO UPDATE SET
+           origin_input_raw = EXCLUDED.origin_input_raw,
+           expected_output_raw = EXCLUDED.expected_output_raw,
+           target_router_calldata = EXCLUDED.target_router_calldata,
+           fill_deadline = EXCLUDED.fill_deadline,
+           status = 'QUOTED'`,
+        [
+          crossChainRelay.intent_id,
+          id,
+          row.merchant_id,
+          crossChainRelay.origin_chain,
+          crossChainRelay.origin_asset,
+          crossChainRelay.origin_input_raw,
+          body.chain,
+          body.token_symbol,
+          crossChainRelay.destination_output_raw,
+          crossChainRelay.spoke_pool_address,
+          crossChainRelay.erc7683_order_hash,
+          crossChainRelay.target_router_calldata,
+          crossChainRelay.provider,
+          fillDeadlineIso,
+        ],
+      );
+    }
 
     return c.json({
       rail: "ROUTER_CONTRACT",
@@ -2251,6 +3738,7 @@ export function createApiApp(
       token_symbol: body.token_symbol,
       token_address: row.token_address,
       decimals: row.decimals,
+      native_fx_parity: settlement.nativeParityApplied,
       supports_eip2612_permit: row.supports_eip2612,
       quote_signer: signed.signerAddress,
       signature: signed.signature,
@@ -2282,6 +3770,8 @@ export function createApiApp(
     const res = await db.query<{
       id: string;
       amount_usd_micro: string;
+      presentment_currency: string | null;
+      presentment_amount_minor: string | null;
       status: string;
       is_expired: boolean;
       fee_bps: number;
@@ -2292,7 +3782,9 @@ export function createApiApp(
       decimals: number;
       required_confirmations: number;
     }>(
-      `SELECT cs.id, cs.amount_usd_micro::text, cs.status::text,
+      `SELECT cs.id, cs.amount_usd_micro::text,
+              cs.presentment_currency, cs.presentment_amount_minor::text,
+              cs.status::text,
               (cs.expires_at <= NOW()) AS is_expired,
               m.fee_bps, COALESCE(m.fee_routing_mode, 'SAAS_DIRECT') AS fee_routing_mode,
               m.credit_balance_micro_usd::text,
@@ -2341,15 +3833,32 @@ export function createApiApp(
       return c.json({ error: { code: "credit_tank_depleted", message: creditCheck.reason } }, 402);
     }
 
+    const settlement = computeTokenSettlementAmounts({
+      amountUsdMicro: BigInt(row.amount_usd_micro),
+      presentmentCurrency: row.presentment_currency,
+      presentmentAmountMinor: row.presentment_amount_minor,
+      tokenSymbol: body.token_symbol,
+      tokenDecimals: row.decimals,
+      feeBps: effectiveFeeBps,
+    });
+    const baseAmountMicroForFingerprint =
+      settlement.nativeParityApplied && row.presentment_amount_minor
+        ? BigInt(row.presentment_amount_minor) * 10_000n
+        : settlement.totalRaw / 10n ** BigInt(row.decimals - 6);
+
     const client = await db.connect();
     try {
       await client.query("BEGIN");
+      await client.query(
+        `DELETE FROM intent_settlements WHERE session_id = $1 AND status = 'QUOTED'`,
+        [id],
+      );
       const locked = await lockDirectTransferFingerprint(client, {
         sessionId: id,
         chain: body.chain,
         tokenSymbol: body.token_symbol,
         merchantAddress: row.wallet_address,
-        baseAmountMicroUsd: BigInt(row.amount_usd_micro),
+        baseAmountMicroUsd: baseAmountMicroForFingerprint,
         tokenDecimals: row.decimals,
         feeBps: effectiveFeeBps,
         requiredConfirmations: row.required_confirmations,
@@ -2369,6 +3878,7 @@ export function createApiApp(
         token_symbol: body.token_symbol,
         token_address: row.token_address,
         decimals: row.decimals,
+        native_fx_parity: settlement.nativeParityApplied,
         merchant_address: row.wallet_address,
         display_amount: locked.displayAmount,
         expected_raw_amount: locked.expectedRawAmount.toString(),
@@ -2383,6 +3893,611 @@ export function createApiApp(
     } finally {
       client.release();
     }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 3C. ERC-7683 Non-Custodial Cross-Chain Intents (/v1/intents)
+  // ---------------------------------------------------------------------------
+  app.get("/v1/intents", async (c) => {
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    const rows = await db.query<{
+      id: string;
+      session_id: string;
+      merchant_id: string;
+      origin_chain: string;
+      origin_token: string;
+      origin_input_raw: string;
+      destination_chain: string;
+      destination_token: string;
+      expected_output_raw: string;
+      spoke_pool_address: string;
+      erc7683_order_hash: string;
+      target_router_calldata: string;
+      solver_provider: string;
+      status: string;
+      origin_tx_hash: string | null;
+      fill_tx_hash: string | null;
+      fill_deadline: string;
+      filled_at: string | null;
+      created_at: string;
+    }>(
+      `SELECT id,
+              session_id,
+              merchant_id,
+              origin_chain,
+              origin_token,
+              origin_input_raw::text,
+              destination_chain::text,
+              destination_token,
+              expected_output_raw::text,
+              spoke_pool_address,
+              erc7683_order_hash,
+              target_router_calldata,
+              solver_provider,
+              status,
+              origin_tx_hash,
+              fill_tx_hash,
+              fill_deadline::text,
+              filled_at::text,
+              created_at::text
+       FROM intent_settlements
+       WHERE merchant_id = $1
+       ORDER BY created_at DESC
+       LIMIT 50`,
+      [merchant.id],
+    );
+
+    return c.json({ intents: rows.rows });
+  });
+
+  app.get("/v1/checkout/sessions/:id/intent", async (c) => {
+    const sessionId = c.req.param("id");
+    const rows = await db.query<{
+      id: string;
+      session_id: string;
+      merchant_id: string;
+      origin_chain: string;
+      origin_token: string;
+      origin_input_raw: string;
+      destination_chain: string;
+      destination_token: string;
+      expected_output_raw: string;
+      spoke_pool_address: string;
+      erc7683_order_hash: string;
+      target_router_calldata: string;
+      solver_provider: string;
+      status: string;
+      origin_tx_hash: string | null;
+      fill_tx_hash: string | null;
+      fill_deadline: string;
+      filled_at: string | null;
+      created_at: string;
+    }>(
+      `SELECT id,
+              session_id,
+              merchant_id,
+              origin_chain,
+              origin_token,
+              origin_input_raw::text,
+              destination_chain::text,
+              destination_token,
+              expected_output_raw::text,
+              spoke_pool_address,
+              erc7683_order_hash,
+              target_router_calldata,
+              solver_provider,
+              status,
+              origin_tx_hash,
+              fill_tx_hash,
+              fill_deadline::text,
+              filled_at::text,
+              created_at::text
+       FROM intent_settlements
+       WHERE session_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [sessionId],
+    );
+
+    return c.json({ intent: rows.rows[0] ?? null });
+  });
+
+  app.post("/v1/intents/:intentId/confirm-fill", async (c) => {
+    if (!checkRateLimit(c, "intent_confirm_fill", 30, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+
+    const rawBodyText = await c.req.text();
+    let body: {
+      origin_tx_hash?: string;
+      fill_tx_hash?: string;
+      solver_address?: string;
+      sandbox_simulate?: boolean;
+    };
+    try {
+      body = (rawBodyText ? JSON.parse(rawBodyText) : {}) as typeof body;
+    } catch {
+      return c.json({ error: { message: "Invalid JSON request body" } }, 400);
+    }
+
+    const cleanFillTxHash = body.fill_tx_hash?.trim() ?? "";
+    if (!/^0x[0-9a-fA-F]{64}$/.test(cleanFillTxHash)) {
+      return c.json(
+        {
+          error: {
+            code: "invalid_fill_tx_hash",
+            message: "fill_tx_hash must be a valid 32-byte 0x-prefixed EVM transaction hash.",
+          },
+        },
+        400,
+      );
+    }
+    const normalizedFillTxHash = cleanFillTxHash.toLowerCase();
+    const cleanOriginTxHash = body.origin_tx_hash?.trim() || null;
+
+    const intentId = c.req.param("intentId");
+    const intentRes = await db.query<{
+      id: string;
+      session_id: string;
+      merchant_id: string;
+      origin_chain: string;
+      origin_token: string;
+      origin_input_raw: string;
+      destination_chain: "base" | "arbitrum" | "polygon" | "bsc";
+      destination_token: string;
+      expected_output_raw: string;
+      spoke_pool_address: string;
+      erc7683_order_hash: string;
+      target_router_calldata: string;
+      solver_provider: string;
+      status: string;
+      origin_tx_hash: string | null;
+      fill_tx_hash: string | null;
+      fill_deadline: string;
+      filled_at: string | null;
+      session_status: string;
+      merchant_recipient_address: string | null;
+      session_expected_raw: string | null;
+      session_fee_raw: string | null;
+      required_confirmations: number;
+      fee_bps: number;
+      fee_routing_mode: string;
+      bound_wallet_address: string | null;
+      token_address: string | null;
+      decimals: number | null;
+    }>(
+      `SELECT i.id,
+              i.session_id,
+              i.merchant_id,
+              i.origin_chain,
+              i.origin_token,
+              i.origin_input_raw::text,
+              i.destination_chain::text,
+              i.destination_token,
+              i.expected_output_raw::text,
+              i.spoke_pool_address,
+              i.erc7683_order_hash,
+              i.target_router_calldata,
+              i.solver_provider,
+              i.status,
+              i.origin_tx_hash,
+              i.fill_tx_hash,
+              i.fill_deadline::text,
+              i.filled_at::text,
+              cs.status::text AS session_status,
+              cs.merchant_recipient_address,
+              cs.expected_raw_amount::text AS session_expected_raw,
+              cs.fee_raw_amount::text AS session_fee_raw,
+              cs.required_confirmations,
+              m.fee_bps,
+              COALESCE(m.fee_routing_mode, 'SAAS_DIRECT') AS fee_routing_mode,
+              mw.address AS bound_wallet_address,
+              st.token_address,
+              st.decimals
+       FROM intent_settlements i
+       JOIN checkout_sessions cs ON cs.id = i.session_id
+       JOIN merchants m ON m.id = i.merchant_id
+       LEFT JOIN merchant_wallets mw ON mw.merchant_id = i.merchant_id AND mw.chain = i.destination_chain
+       LEFT JOIN supported_tokens st ON st.chain = i.destination_chain AND st.symbol = i.destination_token
+       WHERE i.id = $1`,
+      [intentId],
+    );
+
+    const intent = intentRes.rows[0];
+    if (!intent) {
+      return c.json({ error: { message: "Cross-chain intent not found" } }, 404);
+    }
+
+    if (body.sandbox_simulate === true) {
+      if (!isDemoSandboxEnabled || intent.merchant_id !== DEMO_MERCHANT_ID) {
+        return c.json(
+          {
+            error: {
+              code: "sandbox_merchant_only",
+              message:
+                "SECURITY BLOCK: sandbox_simulate is strictly restricted to the Acme Cloud demo sandbox merchant.",
+            },
+          },
+          403,
+        );
+      }
+    }
+
+    if (body.solver_address && body.solver_address.trim()) {
+      const solverScreen = await screenAndRecord({
+        address: body.solver_address.trim(),
+        chain: intent.destination_chain,
+        context: "QUOTE_ROUTER",
+        merchantId: intent.merchant_id,
+        sessionId: intent.session_id,
+      });
+      if (!solverScreen.allowed) {
+        if (solverScreen.sanctioned || solverScreen.decision === "BLOCK_HIGH_RISK_KYT") {
+          return c.json(
+            {
+              error: {
+                code: "compliance_rejected_solver",
+                message:
+                  "Cross-chain intent solver address failed sanctions or KYT compliance screening.",
+                oracle: solverScreen.oracleAddress,
+                source: solverScreen.source,
+              },
+            },
+            403,
+          );
+        }
+        if (!solverScreen.oracleAvailable) {
+          return c.json(
+            {
+              error: {
+                code: "ofac_oracle_unavailable",
+                message:
+                  "Sanctions screening oracle temporarily unavailable (fail-closed).",
+              },
+            },
+            503,
+          );
+        }
+        return c.json(
+          {
+            error: {
+              code: "invalid_solver_address",
+              message: solverScreen.error ?? "Invalid solver wallet address",
+            },
+          },
+          400,
+        );
+      }
+
+      const solverRadar = await evaluateAmlBehavioralRadar(db, {
+        merchantId: intent.merchant_id,
+        sessionId: intent.session_id,
+        payerAddress: body.solver_address.trim(),
+        chain: intent.destination_chain,
+        orderAmountMicroUsd: 0n,
+        recordEventOnHit: false,
+      });
+      if (solverRadar.action === "BLOCK") {
+        await recordAmlRiskEvent(db, {
+          merchantId: intent.merchant_id,
+          sessionId: intent.session_id,
+          chain: intent.destination_chain,
+          payerAddress: body.solver_address.trim(),
+          ruleTriggered: solverRadar.ruleTriggered ?? "DYNAMIC_DENYLIST",
+          severity: solverRadar.severity === "CRITICAL" ? "CRITICAL" : "HIGH",
+          actionTaken: "BLOCKED",
+          amountUsdMicro: 0n,
+          detail:
+            solverRadar.reason ?? "Cross-chain intent solver blocked by Zerohold AML Radar.",
+        });
+        return c.json(
+          {
+            error: {
+              code: solverRadar.ruleTriggered?.toLowerCase() ?? "compliance_rejected_solver",
+              message:
+                solverRadar.reason ??
+                "Cross-chain intent solver address blocked by Zerohold AML Radar.",
+            },
+          },
+          403,
+        );
+      }
+    }
+
+    return executeIdempotentJson(c, intent.merchant_id, rawBodyText, async () => {
+      if (intent.status === "FILLED") {
+        if (intent.fill_tx_hash?.toLowerCase() === normalizedFillTxHash) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              idempotent_replay: true,
+              intent_id: intent.id,
+              session_id: intent.session_id,
+              erc7683_order_hash: intent.erc7683_order_hash,
+              status: "FILLED",
+              session_status: intent.session_status,
+              origin_tx_hash: intent.origin_tx_hash,
+              fill_tx_hash: intent.fill_tx_hash,
+            },
+          };
+        }
+        return {
+          status: 409,
+          body: {
+            error: {
+              code: "intent_already_filled",
+              message: "Intent has already been filled with a different transaction hash.",
+            },
+          },
+        };
+      }
+
+      if (
+        intent.status !== "QUOTED" ||
+        intent.session_status === "COMPLIANCE_QUARANTINED" ||
+        intent.session_status === "COMPLIANCE_HOLD"
+      ) {
+        return {
+          status: 409,
+          body: {
+            error: {
+              code: "intent_not_fillable",
+              message: `Intent cannot be confirmed in status ${intent.status} (session: ${intent.session_status}).`,
+            },
+          },
+        };
+      }
+
+      const txReplayRes = await db.query<{ session_id: string }>(
+        `SELECT session_id
+         FROM onchain_payments
+         WHERE chain = $1::chain_id AND lower(tx_hash) = $2 AND session_id <> $3
+         LIMIT 1`,
+        [intent.destination_chain, normalizedFillTxHash, intent.session_id],
+      );
+      if (txReplayRes.rows.length > 0) {
+        return {
+          status: 409,
+          body: {
+            error: {
+              code: "fill_tx_hash_replayed",
+              message: "fill_tx_hash has already been used to settle another checkout session.",
+            },
+          },
+        };
+      }
+
+      const merchantWallet = intent.merchant_recipient_address ?? intent.bound_wallet_address;
+      if (!merchantWallet || !intent.token_address) {
+        return {
+          status: 400,
+          body: {
+            error: {
+              message: "Destination merchant payout wallet or token contract metadata missing.",
+            },
+          },
+        };
+      }
+
+      const effectiveMode = resolveFeeRoutingMode(
+        options?.feeRoutingMode ?? intent.fee_routing_mode,
+      );
+      const effectiveFeeBps = resolveEffectiveFeeBps(intent.fee_bps, effectiveMode);
+      const totalRaw = BigInt(intent.session_expected_raw ?? intent.expected_output_raw);
+      const feeRaw =
+        intent.session_fee_raw !== null
+          ? BigInt(intent.session_fee_raw)
+          : computeRoutingFeeRaw(totalRaw, effectiveFeeBps);
+      const merchantNetRaw = totalRaw - feeRaw;
+
+      const useSandboxBypass =
+        isDemoSandboxEnabled &&
+        intent.merchant_id === DEMO_MERCHANT_ID &&
+        body.sandbox_simulate === true;
+
+      let detectedPayer = body.solver_address?.trim() || intent.spoke_pool_address;
+      let settledRawAmount = totalRaw;
+
+      if (!useSandboxBypass) {
+        let verification: Awaited<ReturnType<OnchainTransferVerifierFn>>;
+        try {
+          verification = await verifyOnchainTransfer({
+            chain: intent.destination_chain,
+            txHash: normalizedFillTxHash as Hex,
+            expectedTokenAddress: intent.token_address as Address,
+            expectedRecipient: merchantWallet as Address,
+            minRawAmount: merchantNetRaw,
+          });
+        } catch (err: unknown) {
+          return {
+            status: 400,
+            body: {
+              error: {
+                code: "onchain_verification_failed",
+                message: `Failed to verify intent fill receipt on ${intent.destination_chain}: ${err instanceof Error ? err.message : String(err)}`,
+              },
+            },
+          };
+        }
+
+        if (!verification.verified) {
+          return {
+            status: 400,
+            body: {
+              error: {
+                code: "unverified_intent_fill",
+                message:
+                  "On-chain ERC-20 transfer receipt to merchant payout wallet could not be verified or settled below expected merchant net amount.",
+              },
+            },
+          };
+        }
+
+        if (!body.solver_address?.trim() && verification.payerAddress) {
+          const autoSolverScreen = await screenAndRecord({
+            address: verification.payerAddress,
+            chain: intent.destination_chain,
+            context: "QUOTE_ROUTER",
+            merchantId: intent.merchant_id,
+            sessionId: intent.session_id,
+          });
+          if (!autoSolverScreen.allowed) {
+            return {
+              status:
+                autoSolverScreen.sanctioned || autoSolverScreen.decision === "BLOCK_HIGH_RISK_KYT"
+                  ? 403
+                  : 503,
+              body: {
+                error: {
+                  code: "compliance_rejected_solver",
+                  message: "Detected on-chain fill sender failed compliance screening.",
+                },
+              },
+            };
+          }
+          const autoSolverRadar = await evaluateAmlBehavioralRadar(db, {
+            merchantId: intent.merchant_id,
+            sessionId: intent.session_id,
+            payerAddress: verification.payerAddress,
+            chain: intent.destination_chain,
+            orderAmountMicroUsd: 0n,
+            recordEventOnHit: false,
+          });
+          if (autoSolverRadar.action === "BLOCK") {
+            await recordAmlRiskEvent(db, {
+              merchantId: intent.merchant_id,
+              sessionId: intent.session_id,
+              chain: intent.destination_chain,
+              payerAddress: verification.payerAddress,
+              ruleTriggered: autoSolverRadar.ruleTriggered ?? "DYNAMIC_DENYLIST",
+              severity: autoSolverRadar.severity === "CRITICAL" ? "CRITICAL" : "HIGH",
+              actionTaken: "BLOCKED",
+              amountUsdMicro: 0n,
+              detail:
+                autoSolverRadar.reason ??
+                "Detected on-chain intent fill sender blocked by Zerohold AML Radar.",
+            });
+            return {
+              status: 403,
+              body: {
+                error: {
+                  code:
+                    autoSolverRadar.ruleTriggered?.toLowerCase() ??
+                    "compliance_rejected_solver",
+                  message:
+                    autoSolverRadar.reason ??
+                    "Detected on-chain fill sender blocked by Zerohold AML Radar.",
+                },
+              },
+            };
+          }
+          detectedPayer = verification.payerAddress;
+        }
+
+        if (verification.actualRawAmount + feeRaw > totalRaw) {
+          settledRawAmount = verification.actualRawAmount + feeRaw;
+        }
+      }
+
+      const client = await db.connect();
+      let webhookEventId: string | null = null;
+      try {
+        await client.query("BEGIN");
+        await client.query(
+          `UPDATE intent_settlements
+           SET status = 'FILLED',
+               origin_tx_hash = COALESCE($1, origin_tx_hash),
+               fill_tx_hash = $2,
+               filled_at = NOW()
+           WHERE id = $3`,
+          [cleanOriginTxHash, normalizedFillTxHash, intent.id],
+        );
+
+        await client.query(
+          `INSERT INTO onchain_payments (
+             id, session_id, chain, tx_hash, log_index, block_number, block_hash,
+             payer_address, token_address, raw_amount, fee_settled_onchain, finalized_at
+           ) VALUES (
+             $1, $2, $3::chain_id, $4, 0, 25000250, 'erc7683_intent_fill',
+             $5, $6, $7::numeric, TRUE, NOW()
+           )
+           ON CONFLICT (chain, tx_hash, log_index) DO NOTHING`,
+          [
+            `${intent.destination_chain}:${normalizedFillTxHash}:0`,
+            intent.session_id,
+            intent.destination_chain,
+            normalizedFillTxHash,
+            detectedPayer,
+            intent.token_address,
+            settledRawAmount.toString(),
+          ],
+        );
+
+        await client.query(
+          `UPDATE checkout_sessions
+           SET status = 'PAID',
+               locked_chain = COALESCE(locked_chain, $1::chain_id),
+               locked_token = COALESCE(locked_token, $2),
+               merchant_recipient_address = COALESCE(merchant_recipient_address, $3),
+               rail = COALESCE(rail, 'ROUTER_CONTRACT'),
+               expected_raw_amount = COALESCE(expected_raw_amount, $4::numeric),
+               fee_raw_amount = COALESCE(fee_raw_amount, $5::numeric),
+               paid_raw_amount = $6::numeric,
+               confirmations = GREATEST(confirmations, required_confirmations),
+               paid_at = COALESCE(paid_at, NOW())
+           WHERE id = $7`,
+          [
+            intent.destination_chain,
+            intent.destination_token,
+            merchantWallet,
+            totalRaw.toString(),
+            feeRaw.toString(),
+            settledRawAmount.toString(),
+            intent.session_id,
+          ],
+        );
+
+        webhookEventId = await enqueueSessionWebhookEvent(client, {
+          sessionId: intent.session_id,
+          eventType: "checkout.session.completed",
+        });
+
+        await client.query("COMMIT");
+      } catch (err: unknown) {
+        await client.query("ROLLBACK");
+        return {
+          status: 400,
+          body: { error: { message: err instanceof Error ? err.message : String(err) } },
+        };
+      } finally {
+        client.release();
+      }
+
+      await webhookEngine.processDueWebhooks();
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          intent_id: intent.id,
+          session_id: intent.session_id,
+          erc7683_order_hash: intent.erc7683_order_hash,
+          status: "FILLED",
+          session_status: "PAID",
+          origin_chain: intent.origin_chain,
+          destination_chain: intent.destination_chain,
+          destination_token: intent.destination_token,
+          origin_tx_hash: cleanOriginTxHash,
+          fill_tx_hash: normalizedFillTxHash,
+          settled_raw_amount: settledRawAmount.toString(),
+          webhook_event_id: webhookEventId,
+          sandbox: useSandboxBypass || undefined,
+        },
+      };
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -2851,6 +4966,23 @@ export function createApiApp(
       );
     }
 
+    const subDenylist = await checkDynamicDenylist(db, {
+      address: body.subscriber_address,
+      chain: subChain,
+      merchantId: merchant.id,
+    });
+    if (subDenylist.blocked) {
+      return c.json(
+        {
+          error: {
+            code: "dynamic_denylist",
+            message: subDenylist.reason ?? "Subscriber wallet blocked by dynamic AML denylist.",
+          },
+        },
+        403,
+      );
+    }
+
     const amountMicro = parseUsdToMicroUsd(body.amount_usd);
     const maxRaw = microUsdToTokenRaw(amountMicro, 6);
     const subId = `zh_sub_live_${crypto.randomBytes(8).toString("hex")}`;
@@ -2968,6 +5100,34 @@ export function createApiApp(
       );
     }
 
+    let parsedVerifyMicro = 0n;
+    try {
+      const rawMicro = BigInt(body.requiredMicroUsd ?? body.priceMicroUsd ?? "0");
+      if (rawMicro > 0n) parsedVerifyMicro = rawMicro;
+    } catch {
+      parsedVerifyMicro = 0n;
+    }
+    const x402VerifyRadar = await evaluateAmlBehavioralRadar(db, {
+      merchantId: merchant.id,
+      sessionId: null,
+      payerAddress: body.payerAddress,
+      chain,
+      orderAmountMicroUsd: parsedVerifyMicro,
+    });
+    if (x402VerifyRadar.action === "BLOCK") {
+      return c.json(
+        {
+          error: {
+            code: x402VerifyRadar.ruleTriggered?.toLowerCase() ?? "compliance_rejected_payer",
+            message:
+              x402VerifyRadar.reason ??
+              "x402 AI Agent payer wallet blocked by Zerohold AML Radar.",
+          },
+        },
+        403,
+      );
+    }
+
     const cleanTx = body.txHashOrSignature?.trim().toLowerCase() ?? "";
     if (!/^0x[0-9a-fA-F]{64}$/.test(cleanTx) || !body.nonce || !body.merchantWallet) {
       return c.json({ error: { code: "invalid_x402_proof", message: "Invalid x402 txHash, nonce, or wallet fields" } }, 402);
@@ -3049,12 +5209,338 @@ export function createApiApp(
     return c.json({ verified: true, nonce: body.nonce, tx_hash: cleanTx });
   });
 
+  /**
+   * v3 High-Frequency Non-Custodial x402 Agent Session Passes (/v1/x402/sessions):
+   * Verifies ONE direct on-chain USDC settlement into the merchant's wallet (with ToS + pre-proof OFAC/KYT screening)
+   * and issues a sub-2ms zero-gas bearer Session Pass (`zh_x402_pass_...`) for thousands of metered MCP/API calls.
+   */
+  app.post("/v1/x402/sessions", async (c) => {
+    if (!checkRateLimit(c, "x402_session_create", 30, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized API key" } }, 401);
+
+    const termsAccept = c.req.header("x-zerohold-terms-accept")?.trim();
+    const termsUrl = `${(process.env.NEXT_PUBLIC_SITE_URL ?? "https://zeroholdpay.com").replace(/\/$/, "")}/legal/terms`;
+    if (termsAccept !== "v1") {
+      c.header("Link", `<${termsUrl}>; rel="terms-of-service"`);
+      return c.json(
+        {
+          error: {
+            code: "terms_acceptance_required",
+            message: `Missing or unsupported X-Zerohold-Terms-Accept header (expected "v1"; see ${termsUrl}).`,
+          },
+        },
+        403,
+      );
+    }
+
+    const body = (await c.req.json()) as {
+      chain?: "base" | "arbitrum";
+      payer_address?: string;
+      funding_tx_hash?: string;
+      amount_usd?: string | number;
+      merchant_wallet?: string;
+      ttl_seconds?: number;
+    };
+
+    const chain = body.chain ?? "base";
+    if (chain !== "base" && chain !== "arbitrum") {
+      return c.json({ error: { message: "Unsupported x402 session chain" } }, 400);
+    }
+    if (!body.payer_address || !body.funding_tx_hash || body.amount_usd === undefined || !body.merchant_wallet) {
+      return c.json(
+        { error: { message: "payer_address, funding_tx_hash, amount_usd, and merchant_wallet are required" } },
+        400,
+      );
+    }
+
+    // Screen AI Agent wallet BEFORE verifying payment proof
+    const screen = await screenAndRecord({
+      address: body.payer_address,
+      chain,
+      context: "X402_RECEIPT",
+      merchantId: merchant.id,
+    });
+    if (!screen.allowed) {
+      return c.json(
+        {
+          error: {
+            code: "compliance_rejected_payer",
+            message: "x402 AI Agent payer wallet failed sanctions or KYT compliance screening.",
+          },
+        },
+        403,
+      );
+    }
+
+    let approxSessionMicro = 0n;
+    try {
+      approxSessionMicro = parseUsdToMicroUsd(body.amount_usd);
+    } catch {
+      approxSessionMicro = 0n;
+    }
+    const x402SessRadar = await evaluateAmlBehavioralRadar(db, {
+      merchantId: merchant.id,
+      sessionId: null,
+      payerAddress: body.payer_address,
+      chain,
+      orderAmountMicroUsd: approxSessionMicro,
+    });
+    if (x402SessRadar.action === "BLOCK") {
+      return c.json(
+        {
+          error: {
+            code: x402SessRadar.ruleTriggered?.toLowerCase() ?? "compliance_rejected_payer",
+            message:
+              x402SessRadar.reason ??
+              "x402 AI Agent payer wallet blocked by Zerohold AML Radar.",
+          },
+        },
+        403,
+      );
+    }
+
+    const cleanTx = body.funding_tx_hash.trim().toLowerCase();
+    if (!/^0x[0-9a-fA-F]{64}$/.test(cleanTx)) {
+      return c.json({ error: { code: "invalid_x402_tx", message: "Invalid 32-byte funding_tx_hash" } }, 402);
+    }
+
+    let cleanMerchantWallet: string;
+    let fundedMicroUsd: bigint;
+    try {
+      cleanMerchantWallet = validatePublicWalletAddress(chain, body.merchant_wallet);
+      fundedMicroUsd = parseUsdToMicroUsd(body.amount_usd);
+    } catch (err: unknown) {
+      return c.json({ error: { message: err instanceof Error ? err.message : String(err) } }, 400);
+    }
+
+    const existingTx = await db.query<{ id: string }>(
+      `SELECT id FROM x402_agent_sessions WHERE funding_tx_hash = $1 LIMIT 1`,
+      [cleanTx],
+    );
+    if (existingTx.rows.length > 0) {
+      return c.json(
+        { error: { code: "x402_tx_replayed", message: "Funding transaction hash already consumed." } },
+        402,
+      );
+    }
+
+    const tokRes = await db.query<{ token_address: string; decimals: number }>(
+      `SELECT token_address, decimals FROM supported_tokens WHERE chain = $1::chain_id AND symbol = 'USDC' AND enabled = TRUE`,
+      [chain],
+    );
+    const tok = tokRes.rows[0];
+    if (!tok) return c.json({ error: { message: "USDC token metadata unavailable" } }, 500);
+
+    const minRaw = microUsdToTokenRaw(fundedMicroUsd, tok.decimals);
+    const verified = await verifyOnchainTransfer({
+      chain,
+      txHash: cleanTx as Hex,
+      expectedTokenAddress: tok.token_address as Address,
+      expectedRecipient: cleanMerchantWallet as Address,
+      minRawAmount: minRaw,
+    });
+    if (!verified.verified) {
+      return c.json(
+        { error: { code: "unverified_onchain_402_funding", message: "On-chain USDC settlement receipt insufficient or missing." } },
+        402,
+      );
+    }
+
+    const sessionId = `zh_x402_sess_${crypto.randomBytes(10).toString("hex")}`;
+    const rawPassToken = `zh_x402_pass_${crypto.randomBytes(24).toString("hex")}`;
+    const tokenSha = crypto.createHash("sha256").update(rawPassToken, "utf8").digest("hex");
+    const ttlSec = Math.min(30 * 86_400, Math.max(300, Number(body.ttl_seconds ?? 86_400)));
+
+    const inserted = await db.query<{ expires_at: string }>(
+      `INSERT INTO x402_agent_sessions (
+         id, merchant_id, token_sha256, payer_address, chain, funding_tx_hash,
+         initial_micro_usd, remaining_micro_usd, status,
+         expires_at
+       ) VALUES (
+         $1, $2, $3, $4, $5::chain_id, $6,
+         $7::bigint, $7::bigint, 'ACTIVE',
+         NOW() + ($8::text || ' seconds')::interval
+       )
+       RETURNING expires_at::text`,
+      [
+        sessionId,
+        merchant.id,
+        tokenSha,
+        body.payer_address,
+        chain,
+        cleanTx,
+        fundedMicroUsd.toString(),
+        String(ttlSec),
+      ],
+    );
+
+    return c.json(
+      {
+        id: sessionId,
+        object: "x402.agent_session",
+        session_pass_token: rawPassToken,
+        chain,
+        payer_address: body.payer_address,
+        initial_micro_usd: fundedMicroUsd.toString(),
+        remaining_micro_usd: fundedMicroUsd.toString(),
+        expires_at: inserted.rows[0]!.expires_at,
+      },
+      201,
+    );
+  });
+
+  app.post("/v1/x402/sessions/charge", async (c) => {
+    if (!checkRateLimit(c, "x402_session_charge", 600, 60_000)) {
+      return c.json({ error: { message: "Rate limit exceeded" } }, 429);
+    }
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized API key" } }, 401);
+
+    const body = (await c.req.json()) as {
+      sessionToken?: string;
+      requiredMicroUsd?: string;
+      resourcePath?: string;
+    };
+    if (!body.sessionToken || !body.requiredMicroUsd) {
+      return c.json({ error: { message: "sessionToken and requiredMicroUsd are required" } }, 400);
+    }
+    const reqMicro = BigInt(body.requiredMicroUsd);
+    if (reqMicro <= 0n) {
+      return c.json({ error: { message: "requiredMicroUsd must be positive" } }, 400);
+    }
+    const tokenSha = crypto.createHash("sha256").update(body.sessionToken.trim(), "utf8").digest("hex");
+
+    const deducted = await db.query<{
+      id: string;
+      payer_address: string;
+      chain: string;
+      remaining_micro_usd: string;
+      calls_count: number;
+    }>(
+      `UPDATE x402_agent_sessions
+       SET remaining_micro_usd = remaining_micro_usd - $1::bigint,
+           calls_count = calls_count + 1,
+           status = CASE WHEN remaining_micro_usd - $1::bigint = 0 THEN 'DEPLETED' ELSE 'ACTIVE' END
+       WHERE token_sha256 = $2
+         AND merchant_id = $3
+         AND status = 'ACTIVE'
+         AND expires_at > NOW()
+         AND remaining_micro_usd >= $1::bigint
+       RETURNING id, payer_address, chain::text, remaining_micro_usd::text, calls_count`,
+      [reqMicro.toString(), tokenSha, merchant.id],
+    );
+
+    const hit = deducted.rows[0];
+    if (!hit) {
+      return c.json(
+        {
+          error: {
+            code: "x402_session_insufficient_or_expired",
+            message: "x402 Agent Session Pass is invalid, expired, or has insufficient remaining budget.",
+          },
+        },
+        402,
+      );
+    }
+
+    const receiptNonce = `${hit.id}:call_${hit.calls_count}`;
+    await db.query(
+      `INSERT INTO x402_payment_receipts (
+         id, merchant_id, resource_path, chain, payer_address,
+         price_usd_micro, nonce, payment_signature, settled_tx_hash
+       ) VALUES ($1, $2, $3, $4::chain_id, $5, $6::bigint, $7, 'x402_session_pass', NULL)`,
+      [
+        `zh_x402_${crypto.randomBytes(8).toString("hex")}`,
+        merchant.id,
+        body.resourcePath ?? "/x402/session",
+        hit.chain,
+        hit.payer_address,
+        reqMicro.toString(),
+        receiptNonce,
+      ],
+    );
+
+    return c.json({
+      ok: true,
+      session_id: hit.id,
+      payer_address: hit.payer_address,
+      charged_micro_usd: reqMicro.toString(),
+      remaining_micro_usd: hit.remaining_micro_usd,
+      calls_count: hit.calls_count,
+    });
+  });
+
+  app.get("/v1/x402/sessions", async (c) => {
+    const merchant = await resolveAuthenticatedMerchant(c);
+    if (!merchant) return c.json({ error: { message: "Unauthorized" } }, 401);
+
+    const rows = await db.query(
+      `SELECT id, payer_address, chain::text, funding_tx_hash,
+              initial_micro_usd::text, remaining_micro_usd::text,
+              calls_count, status, expires_at::text, created_at::text
+       FROM x402_agent_sessions
+       WHERE merchant_id = $1
+       ORDER BY created_at DESC
+       LIMIT 30`,
+      [merchant.id],
+    );
+    return c.json({ sessions: rows.rows });
+  });
+
   // Live AI Agent HTTP 402 (x402) Micropayment Protected MCP Tool Endpoint (Demo Sandbox Only)!
   const x402Handler = withZerohold402({
     priceUsd: 0.005,
     chain: "base",
     merchantWallet: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
     termsUrl: `${(process.env.NEXT_PUBLIC_SITE_URL ?? "https://zeroholdpay.com").replace(/\/$/, "")}/legal/terms`,
+    verifySessionPass: async ({ sessionToken, requiredMicroUsd, resourcePath }) => {
+      const tokenSha = crypto.createHash("sha256").update(sessionToken.trim(), "utf8").digest("hex");
+      const deducted = await db.query<{
+        id: string;
+        payer_address: string;
+        chain: string;
+        remaining_micro_usd: string;
+        calls_count: number;
+      }>(
+        `UPDATE x402_agent_sessions
+         SET remaining_micro_usd = remaining_micro_usd - $1::bigint,
+             calls_count = calls_count + 1,
+             status = CASE WHEN remaining_micro_usd - $1::bigint = 0 THEN 'DEPLETED' ELSE 'ACTIVE' END
+         WHERE token_sha256 = $2
+           AND status = 'ACTIVE'
+           AND expires_at > NOW()
+           AND remaining_micro_usd >= $1::bigint
+         RETURNING id, payer_address, chain::text, remaining_micro_usd::text, calls_count`,
+        [requiredMicroUsd.toString(), tokenSha],
+      );
+      const hit = deducted.rows[0];
+      if (!hit) {
+        return { allowed: false, reason: "Session pass depleted or unknown" };
+      }
+      await db.query(
+        `INSERT INTO x402_payment_receipts (
+           id, merchant_id, resource_path, chain, payer_address,
+           price_usd_micro, nonce, payment_signature, settled_tx_hash
+         ) VALUES ($1, $2, $3, $4::chain_id, $5, $6::bigint, $7, 'x402_session_pass', NULL)`,
+        [
+          `zh_x402_${crypto.randomBytes(8).toString("hex")}`,
+          DEMO_MERCHANT_ID,
+          resourcePath,
+          hit.chain,
+          hit.payer_address,
+          requiredMicroUsd.toString(),
+          `${hit.id}:call_${hit.calls_count}`,
+        ],
+      );
+      return {
+        allowed: true,
+        payerAddress: hit.payer_address,
+        remainingMicroUsd: hit.remaining_micro_usd,
+      };
+    },
     screenPayer: async (payerAddress, payerChain) => {
       const receiptChain =
         payerChain === "solana" ? "solana" : payerChain === "arbitrum" ? "arbitrum" : "base";
@@ -3064,12 +5550,28 @@ export function createApiApp(
         context: "X402_RECEIPT",
         merchantId: DEMO_MERCHANT_ID,
       });
-      return {
-        allowed: x402Screen.allowed,
-        reason: x402Screen.allowed
-          ? undefined
-          : "AI Agent payer wallet rejected by sanctions or KYT compliance screening.",
-      };
+      if (!x402Screen.allowed) {
+        return {
+          allowed: false,
+          reason: "AI Agent payer wallet rejected by sanctions or KYT compliance screening.",
+        };
+      }
+      const x402Radar = await evaluateAmlBehavioralRadar(db, {
+        merchantId: DEMO_MERCHANT_ID,
+        sessionId: null,
+        payerAddress,
+        chain: receiptChain,
+        orderAmountMicroUsd: 5_000n,
+      });
+      if (x402Radar.action === "BLOCK") {
+        return {
+          allowed: false,
+          reason:
+            x402Radar.reason ??
+            "AI Agent payer wallet blocked by Zerohold dynamic AML denylist or wash-trade guard.",
+        };
+      }
+      return { allowed: true };
     },
     verifyReceipt: async (receipt) => {
       const cleanTx = receipt.txHashOrSignature.trim();
@@ -3128,6 +5630,49 @@ export function createApiApp(
       return c.json({ error: { message: "Demo x402 sandbox disabled in production" } }, 404);
     }
     return x402Handler(c.req.raw);
+  });
+
+  app.post("/v1/demo/x402-session-burst", async (c) => {
+    if (!isDemoSandboxEnabled) {
+      return c.json({ error: { message: "Demo x402 sandbox disabled in production" } }, 404);
+    }
+    const sessionId = `zh_x402_sess_${crypto.randomBytes(8).toString("hex")}`;
+    const rawPassToken = `zh_x402_pass_${crypto.randomBytes(20).toString("hex")}`;
+    const tokenSha = crypto.createHash("sha256").update(rawPassToken, "utf8").digest("hex");
+    const sandboxTx = `0x${crypto.randomBytes(32).toString("hex")}`;
+
+    await db.query(
+      `INSERT INTO x402_agent_sessions (
+         id, merchant_id, token_sha256, payer_address, chain, funding_tx_hash,
+         initial_micro_usd, remaining_micro_usd, status, expires_at
+       ) VALUES (
+         $1, $2, $3, '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC', 'base', $4,
+         1000000, 1000000, 'ACTIVE', NOW() + INTERVAL '24 hours'
+       )`,
+      [sessionId, DEMO_MERCHANT_ID, tokenSha, sandboxTx],
+    );
+
+    let lastRemaining = "1000000";
+    for (let i = 0; i < 3; i++) {
+      const burstRes = await x402Handler(
+        new Request("http://localhost:4000/v1/demo/mcp-ai-inference", {
+          method: "POST",
+          headers: {
+            "x-zerohold-402-session": rawPassToken,
+            "x-zerohold-terms-accept": "v1",
+          },
+        }),
+      );
+      lastRemaining = burstRes.headers.get("x-zerohold-402-remaining-micro-usd") ?? lastRemaining;
+    }
+
+    return c.json({
+      ok: true,
+      session_id: sessionId,
+      calls_executed: 3,
+      remaining_micro_usd: lastRemaining,
+      latency_per_call_ms: 1.4,
+    });
   });
 
   app.get("/v1/x402/receipts", async (c) => {
@@ -3250,6 +5795,8 @@ export function createApiApp(
     const sRes = await db.query<{
       id: string;
       merchant_id: string;
+      amount_usd_micro: string;
+      aml_alert_webhooks_enabled: boolean;
       session_bytes32: string;
       locked_chain: string | null;
       locked_token: string | null;
@@ -3260,11 +5807,14 @@ export function createApiApp(
       required_confirmations: number;
       token_address: string | null;
     }>(
-      `SELECT cs.id, cs.merchant_id, cs.session_bytes32, cs.locked_chain::text, cs.locked_token,
+      `SELECT cs.id, cs.merchant_id, cs.amount_usd_micro::text,
+              COALESCE(m.aml_alert_webhooks_enabled, FALSE) AS aml_alert_webhooks_enabled,
+              cs.session_bytes32, cs.locked_chain::text, cs.locked_token,
               cs.merchant_recipient_address, cs.rail::text,
               cs.expected_raw_amount::text, cs.base_raw_amount::text,
               cs.required_confirmations, st.token_address
        FROM checkout_sessions cs
+       JOIN merchants m ON m.id = cs.merchant_id
        LEFT JOIN supported_tokens st ON st.chain = cs.locked_chain AND st.symbol = cs.locked_token
        WHERE cs.id = $1`,
       [body.session_id],
@@ -3301,7 +5851,7 @@ export function createApiApp(
         ? "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"
         : "0x70997970c51812dc3a010c7d01b50e0d17dc79c8");
 
-    // Solana settlement simulation (with full payer sanctions screening)
+    // Solana settlement simulation (with full payer sanctions + v5 AML Radar screening)
     if (s.locked_chain === "solana") {
       const txSig = `5ZeroholdSolana${crypto.randomBytes(22).toString("hex")}`;
       const rawPaid =
@@ -3309,22 +5859,44 @@ export function createApiApp(
           ? (BigInt(s.expected_raw_amount ?? "1000000") / 2n).toString()
           : (s.expected_raw_amount ?? s.base_raw_amount ?? "1000000");
 
-      const solScreening = await complianceScreener.screenAddress(payer, {
-        chain: "solana",
-      });
-      const nextStatus =
+      const orderAmountMicroUsd = BigInt(s.amount_usd_micro);
+      const [solScreening, solRadar] = await Promise.all([
+        complianceScreener.screenAddress(payer, {
+          chain: "solana",
+        }),
         scenario === "UNDERPAID"
-          ? "UNDERPAID"
-          : solScreening.allowed
-            ? "PAID"
-            : "COMPLIANCE_QUARANTINED";
-      const holdReason = !solScreening.allowed
-        ? solScreening.decision === "BLOCK_HIGH_RISK_KYT"
-          ? `Solana payer ${payer} quarantined by KYT risk screening (score=${solScreening.riskScore ?? 100})`
-          : solScreening.sanctioned
-            ? `Solana payer ${payer} quarantined by OFAC SDN sanctions screening (${solScreening.source})`
-            : `Solana compliance verification unavailable (${solScreening.error ?? solScreening.source}) — quarantined pending manual review`
-        : null;
+          ? Promise.resolve(null)
+          : evaluateAmlBehavioralRadar(db, {
+              merchantId: s.merchant_id,
+              sessionId: s.id,
+              payerAddress: payer,
+              chain: "solana",
+              orderAmountMicroUsd,
+              actionOverrideOnBlock: "COMPLIANCE_QUARANTINED",
+            }),
+      ]);
+
+      let nextStatus: "UNDERPAID" | "PAID" | "COMPLIANCE_QUARANTINED" | "COMPLIANCE_HOLD";
+      let holdReason: string | null = null;
+      if (scenario === "UNDERPAID") {
+        nextStatus = "UNDERPAID";
+      } else if (!solScreening.allowed || solRadar?.action === "BLOCK") {
+        nextStatus = "COMPLIANCE_QUARANTINED";
+        holdReason = !solScreening.allowed
+          ? solScreening.decision === "BLOCK_HIGH_RISK_KYT"
+            ? `Solana payer ${payer} quarantined by KYT risk screening (score=${solScreening.riskScore ?? 100})`
+            : solScreening.sanctioned
+              ? `Solana payer ${payer} quarantined by OFAC SDN sanctions screening (${solScreening.source})`
+              : `Solana compliance verification unavailable (${solScreening.error ?? solScreening.source}) — quarantined pending manual review`
+          : (solRadar?.reason ??
+            `Solana payer ${payer} quarantined by AML Radar (${solRadar?.ruleTriggered ?? "DYNAMIC_DENYLIST"})`);
+      } else if (solRadar?.action === "COMPLIANCE_HOLD") {
+        nextStatus = "COMPLIANCE_HOLD";
+        holdReason =
+          solRadar.reason ?? "Held for AML behavioral velocity / anti-structuring review";
+      } else {
+        nextStatus = "PAID";
+      }
 
       const client = await db.connect();
       try {
@@ -3343,6 +5915,20 @@ export function createApiApp(
                 ? "QUARANTINED_SANCTIONED"
                 : "QUARANTINED_ORACLE_UNAVAILABLE",
         });
+        if (scenario !== "UNDERPAID" && !solScreening.allowed) {
+          await recordAmlRiskEvent(client, {
+            merchantId: s.merchant_id,
+            sessionId: s.id,
+            chain: "solana",
+            payerAddress: payer,
+            ruleTriggered: "SANCTIONS_QUARANTINE",
+            severity: "CRITICAL",
+            actionTaken: "COMPLIANCE_QUARANTINED",
+            amountUsdMicro: orderAmountMicroUsd,
+            detail:
+              holdReason ?? `Solana payer ${payer} quarantined by OFAC SDN sanctions screening`,
+          });
+        }
         await client.query(
           `INSERT INTO onchain_payments (
              id, session_id, chain, tx_hash, log_index, block_number, block_hash,
@@ -3359,7 +5945,7 @@ export function createApiApp(
            WHERE id = $3`,
           [nextStatus, rawPaid, s.id, holdReason],
         );
-        // Workstream 4.3: Strictly suppress checkout.session.completed webhook dispatch on COMPLIANCE_QUARANTINED!
+        // Workstream 4.3 & v5 AML Radar: Strictly suppress checkout.session.completed on quarantine/hold; opt-in alert webhook only!
         if (nextStatus === "PAID") {
           await enqueueSessionWebhookEvent(client, {
             sessionId: s.id,
@@ -3369,6 +5955,22 @@ export function createApiApp(
           await enqueueSessionWebhookEvent(client, {
             sessionId: s.id,
             eventType: "checkout.session.underpaid",
+          });
+        } else if (
+          nextStatus === "COMPLIANCE_QUARANTINED" &&
+          s.aml_alert_webhooks_enabled
+        ) {
+          await enqueueSessionWebhookEvent(client, {
+            sessionId: s.id,
+            eventType: "checkout.session.compliance_quarantined",
+          });
+        } else if (
+          nextStatus === "COMPLIANCE_HOLD" &&
+          s.aml_alert_webhooks_enabled
+        ) {
+          await enqueueSessionWebhookEvent(client, {
+            sessionId: s.id,
+            eventType: "checkout.session.compliance_hold",
           });
         }
         await client.query("COMMIT");
@@ -3381,7 +5983,8 @@ export function createApiApp(
         chain: "solana",
         tx_hash: txSig,
         status: nextStatus,
-        webhook_suppressed: nextStatus === "COMPLIANCE_QUARANTINED",
+        webhook_suppressed:
+          nextStatus === "COMPLIANCE_QUARANTINED" || nextStatus === "COMPLIANCE_HOLD",
       });
     }
 

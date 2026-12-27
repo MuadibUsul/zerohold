@@ -7,26 +7,24 @@ export const SITE_URL = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://zeroholdpa
 export const SITE = {
   name: "Zerohold",
   url: SITE_URL,
-  title: "Zerohold — Non-Custodial Dual-Rail Web3 Payment Routing Infrastructure",
+  title: "Zerohold — Global Non-Custodial Clearing Network for Internet & Agentic Commerce",
   shortDescription:
-    "Non-custodial dual-rail stablecoin payment routing for AI SaaS and developers. Funds settle 100% directly to the merchant's wallet in SAAS_DIRECT mode — zero custody, zero admin control.",
+    "Global non-custodial clearing and agentic payment infrastructure. Multi-currency checkouts, reusable payment links, ERC-1271 smart-account mandates, and sub-2ms x402 AI agent streams settling 100% directly to your treasury.",
   description:
-    "Zerohold is non-custodial dual-rail Web3 payment routing infrastructure. Customer payments in USDC and USDT transfer directly from payer to the merchant's own wallet on-chain — Zerohold never holds funds or private keys. Ergonomic REST API and Node SDK (zh_ native resource IDs), HMAC-SHA256 webhooks, permissionless recurring mandates, hosted checkout, and HTTP 402 micropayments for AI agents across Base, Arbitrum, Polygon, BNB Chain, and Solana.",
+    "Zerohold is the global non-custodial clearing network for internet and agentic commerce. Price in 10 global currencies (USD, EUR, GBP, SGD, JPY, HKD, CAD, AUD, CHF, AED) while settling USDC and USDT 100% directly into your own cold wallet or Safe multisig with zero custody pools. Built with Stripe-grade Idempotency-Key APIs, reusable multi-buyer Payment Links (zh_pl_), tamper-evident Cryptographic Settlement Receipts (zh_rcpt_), ERC-1271 Smart Account recurring mandates, and sub-2ms x402 AI agent session passes across Base, Arbitrum, Solana, Polygon, and BNB Chain.",
   keywords: [
+    "global non-custodial payment clearing network",
+    "agentic commerce payment infrastructure",
     "non-custodial USDC checkout",
-    "no-code crypto payment link",
-    "direct to wallet stablecoin payment gateway",
-    "non-custodial payment routing infrastructure",
-    "dual-rail stablecoin payments",
-    "USDC payments API",
-    "USDT hosted checkout",
+    "multi-currency stablecoin payment gateway",
+    "reusable crypto payment links",
+    "x402 HTTP 402 AI agent micropayments",
+    "ERC-1271 Safe multisig recurring billing",
+    "cryptographic settlement receipt",
+    "direct to wallet stablecoin billing for SaaS",
     "accept Binance OKX USDT payments",
-    "Web3 payment routing for SaaS",
-    "x402 HTTP 402 payments",
-    "AI agent micropayments",
     "Base USDC EIP-2612 permit",
     "Solana Pay atomic transfer",
-    "permissionless subscription mandates",
   ],
   locale: "en_US",
   operator: {
@@ -37,6 +35,6 @@ export const SITE = {
   },
   legal: {
     effectiveDate: "December 9, 2026",
-    lastUpdated: "December 9, 2026",
+    lastUpdated: "December 27, 2026",
   },
 } as const;

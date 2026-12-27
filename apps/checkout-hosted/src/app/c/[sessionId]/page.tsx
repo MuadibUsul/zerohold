@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import { renderSVG } from "uqr";
 import type { Address, Hex } from "viem";
@@ -59,6 +59,12 @@ interface SessionDetail {
     | "COMPLIANCE_HOLD"
     | "COMPLIANCE_QUARANTINED";
   compliance_hold_reason?: string | null;
+  presentment_currency?: string;
+  presentment_display?: string;
+  fx_rate_micro_usd?: string;
+  tax_usd?: string;
+  invoice_number?: string | null;
+  receipt_available?: boolean;
   amount_usd: string;
   fee_usd: string;
   merchant_net_usd: string;
@@ -106,6 +112,7 @@ interface RouterQuoteResponse {
   quote_signer?: string;
   signature?: string;
   display_amount: string;
+  native_fx_parity?: boolean;
   solana_reference_pubkey?: string;
   serialized_transaction_base64?: string;
   quote?: {
@@ -123,6 +130,22 @@ interface RouterQuoteResponse {
     origin_asset: string;
     estimated_fill_seconds: number;
     route_note: string;
+    intent_id?: string;
+    standard?: string;
+    spoke_pool_address?: string;
+    origin_chain?: string;
+    origin_input_raw?: string;
+    origin_input_display?: string;
+    destination_chain?: string;
+    destination_chain_id?: number;
+    destination_token?: string;
+    destination_output_raw?: string;
+    destination_output_display?: string;
+    bridge_slippage_bps?: number;
+    erc7683_order_hash?: string;
+    target_router_address?: string;
+    target_router_calldata?: string;
+    fill_deadline_unix?: number;
   } | null;
 }
 
@@ -131,6 +154,7 @@ interface DirectLockResponse {
   chain: string;
   fee_routing_mode?: "SAAS_DIRECT" | "PROTOCOL_SPLIT";
   fee_bps?: number;
+  native_fx_parity?: boolean;
   token_symbol: string;
   token_address: string;
   decimals: number;
@@ -175,6 +199,17 @@ export default function HostedCheckoutSessionPage() {
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [remainingSeconds, setRemainingSeconds] = useState<number>(1800);
   const [showProofDetails, setShowProofDetails] = useState(false);
+  const [cryptoReceipt, setCryptoReceipt] = useState<{
+    verified: boolean;
+    receipt: {
+      id: string;
+      invoice_number: string;
+      presentment: { formatted_amount: string };
+      cryptographic_proof: { sha256_digest: string; attestation_signature: string };
+    };
+  } | null>(null);
+  const [loadingReceipt, setLoadingReceipt] = useState(false);
+  const didInitPreferredTokenRef = useRef(false);
 
   const fetchSession = useCallback(async () => {
     if (!sessionId) return;
@@ -182,6 +217,23 @@ export default function HostedCheckoutSessionPage() {
     if (!res.ok) return;
     const data = (await res.json()) as SessionDetail;
     setSession(data);
+    if (!didInitPreferredTokenRef.current) {
+      didInitPreferredTokenRef.current = true;
+      const hasSelectedChain = data.available_tokens.some((t) => t.chain === selectedChain);
+      const initialChain = hasSelectedChain
+        ? selectedChain
+        : (data.available_tokens[0]?.chain ?? selectedChain);
+      if (!hasSelectedChain && data.available_tokens[0]) {
+        setSelectedChain(initialChain);
+      }
+      if (
+        data.presentment_currency === "EUR" &&
+        selectedToken === "USDC" &&
+        data.available_tokens.some((t) => t.chain === initialChain && t.symbol === "EURC")
+      ) {
+        setSelectedToken("EURC");
+      }
+    }
     setPayerAddress((prev) =>
       prev || (data.is_demo_sandbox ? "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" : ""),
     );
@@ -190,7 +242,7 @@ export default function HostedCheckoutSessionPage() {
       Math.floor((new Date(data.expires_at).getTime() - Date.now()) / 1000),
     );
     setRemainingSeconds(diff);
-  }, [sessionId]);
+  }, [selectedChain, selectedToken, sessionId]);
 
   useEffect(() => {
     fetchSession();
@@ -281,6 +333,33 @@ export default function HostedCheckoutSessionPage() {
     await navigator.clipboard.writeText(value);
     setCopiedField(key);
     setTimeout(() => setCopiedField(null), 1600);
+  }
+
+  async function handleInspectReceipt() {
+    if (!sessionId) return;
+    setLoadingReceipt(true);
+    try {
+      const res = await fetch(`${API_URL}/v1/checkout/sessions/${sessionId}/receipt`);
+      if (res.ok) {
+        const data = await res.json();
+        setCryptoReceipt(data);
+      }
+    } finally {
+      setLoadingReceipt(false);
+    }
+  }
+
+  function handleDownloadReceiptJson() {
+    if (!cryptoReceipt) return;
+    const blob = new Blob([JSON.stringify(cryptoReceipt, null, 2)], { type: "application/json" });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${cryptoReceipt.receipt.id}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.URL.revokeObjectURL(url);
   }
 
   async function runChainSimulation(
@@ -525,6 +604,16 @@ export default function HostedCheckoutSessionPage() {
     routerQuote?.platform_fee_wallet ??
     session.merchant.fee_recipient ??
     null;
+  const isNativeEurcParity = Boolean(
+    (activeTab === "WALLET_A"
+      ? routerQuote?.token_symbol === selectedToken && routerQuote?.native_fx_parity
+      : directLock?.token_symbol === selectedToken && directLock?.native_fx_parity) ||
+      (session.presentment_currency === "EUR" && selectedToken === "EURC"),
+  );
+  const activeWalletDisplayAmount =
+    routerQuote && routerQuote.token_symbol === selectedToken
+      ? routerQuote.display_amount
+      : session.amount_usd;
 
   return (
     <div className="min-h-screen grid grid-cols-1 md:grid-cols-12">
@@ -554,20 +643,30 @@ export default function HostedCheckoutSessionPage() {
             </span>
           </div>
 
-          {/* Big Tabular Price */}
+          {/* Big Tabular Price + Multi-Currency FX Breakdown */}
           <div className="mb-8">
             <p className="text-sm font-medium text-zh-muted mb-1">
               {session.description ?? "Direct Stablecoin Order"}
             </p>
-            <div className="flex items-baseline gap-2">
+            <div className="flex flex-wrap items-baseline gap-2">
               <span className="font-mono text-4xl lg:text-[42px] font-semibold tracking-tight text-zh-obsidian tabular-nums">
-                ${session.amount_usd}
+                {session.presentment_currency && session.presentment_currency !== "USD"
+                  ? session.presentment_display
+                  : `$${session.amount_usd}`}
               </span>
-              <span className="text-sm font-medium text-zh-muted">USD equiv.</span>
+              <span className="text-sm font-medium text-zh-muted">
+                {isNativeEurcParity
+                  ? "1:1 Native EURC · 0.00% FX"
+                  : session.presentment_currency && session.presentment_currency !== "USD"
+                    ? `Locked FX → $${session.amount_usd} USD`
+                    : "USD equiv."}
+              </span>
             </div>
-            {session.client_reference_id && (
+            {(session.client_reference_id || session.invoice_number) && (
               <p className="mt-1.5 text-xs text-zh-muted font-mono">
-                Ref: {session.client_reference_id}
+                {session.invoice_number ? `Invoice: ${session.invoice_number}` : ""}
+                {session.invoice_number && session.client_reference_id ? " · " : ""}
+                {session.client_reference_id ? `Ref: ${session.client_reference_id}` : ""}
               </p>
             )}
           </div>
@@ -580,6 +679,13 @@ export default function HostedCheckoutSessionPage() {
                 0 Contract Balance
               </span>
             </div>
+
+            {isNativeEurcParity && (
+              <div className="inline-flex items-center gap-1.5 rounded-full bg-zh-emeraldSoft border border-emerald-200 px-2.5 py-1 font-mono text-[11px] font-semibold text-zh-emeraldDark">
+                <span>✓</span>
+                <span>1:1 Native EURC Parity (0.00% FX Spread)</span>
+              </div>
+            )}
 
             <div className="space-y-2.5 pt-1 text-sm">
               <div className="flex items-center justify-between">
@@ -617,7 +723,7 @@ export default function HostedCheckoutSessionPage() {
                 <span className="font-mono tabular-nums">
                   {activeTab === "EXCHANGE_B" && directLock
                     ? `${directLock.display_amount} ${directLock.token_symbol}`
-                    : `${session.amount_usd} ${selectedToken}`}
+                    : `${activeWalletDisplayAmount} ${selectedToken}`}
                 </span>
               </div>
             </div>
@@ -674,16 +780,50 @@ export default function HostedCheckoutSessionPage() {
       {/* RIGHT COLUMN — Precision Checkout Studio */}
       <main className="md:col-span-7 bg-white/80 backdrop-blur-xl px-6 py-8 md:px-10 lg:px-14 md:py-14">
         <div className="max-w-lg mx-auto md:mx-0 w-full">
-          {session.status === "COMPLIANCE_QUARANTINED" || session.status === "COMPLIANCE_HOLD" ? (
+          {session.status === "COMPLIANCE_HOLD" ? (
+            <div className="rounded-2xl border border-amber-200 bg-amber-50/60 p-8 shadow-zh-checkout">
+              <div className="inline-flex items-center gap-2 rounded-full bg-amber-100 border border-amber-300 px-3 py-1 font-mono text-[11px] font-semibold text-amber-900 mb-4">
+                <span>⏳</span>
+                <span>COMPLIANCE_HOLD · MANUAL REVIEW QUEUED</span>
+              </div>
+              <h1 className="text-2xl font-semibold tracking-tight text-zh-obsidian mb-1.5">
+                Held for AML velocity / anti-structuring review
+              </h1>
+              <p className="text-sm text-zh-slate mb-4 leading-relaxed">
+                Your on-chain settlement has been detected, and automatic fulfillment plus{" "}
+                <code>checkout.session.completed</code> webhook dispatch are temporarily paused pending manual review by{" "}
+                <strong>{session.merchant.name}</strong>&apos;s compliance officer. Do not send a duplicate payment.
+              </p>
+              {session.compliance_hold_reason && (
+                <div className="rounded-xl bg-white border border-amber-200 p-3.5 font-mono text-xs text-amber-900 mb-4">
+                  {session.compliance_hold_reason}
+                </div>
+              )}
+              <div className="rounded-xl bg-white/90 border border-amber-200/80 p-3.5 space-y-1.5 text-xs">
+                <div className="flex justify-between">
+                  <span className="text-zh-muted">Session Reference</span>
+                  <span className="font-mono text-zh-obsidian">{session.id}</span>
+                </div>
+                {activePayment && (
+                  <div className="flex justify-between">
+                    <span className="text-zh-muted">Detected Tx Hash</span>
+                    <span className="font-mono text-amber-900 truncate max-w-[240px]">
+                      {activePayment.tx_hash}
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : session.status === "COMPLIANCE_QUARANTINED" ? (
             <div className="rounded-2xl border border-rose-200 bg-rose-50/50 p-8 shadow-zh-checkout">
               <div className="h-12 w-12 rounded-full bg-rose-600 text-white flex items-center justify-center text-xl font-bold mb-5 shadow-sm">
                 !
               </div>
               <h1 className="text-2xl font-semibold tracking-tight text-zh-obsidian mb-1.5">
-                Quarantined by compliance screening
+                Quarantined by sanctions / AML blacklist screening
               </h1>
               <p className="text-sm text-zh-slate mb-4">
-                Automatic fulfillment and <code>checkout.session.completed</code> webhook dispatch have been suppressed pending compliance review by {session.merchant.name}.
+                Automatic fulfillment and <code>checkout.session.completed</code> webhook dispatch have been permanently suppressed due to OFAC SDN, on-chain sanctions oracle, KYT risk, or dynamic AML denylist enforcement by {session.merchant.name}.
               </p>
               {session.compliance_hold_reason && (
                 <div className="rounded-xl bg-white border border-rose-200 p-3.5 font-mono text-xs text-rose-800">
@@ -727,6 +867,41 @@ export default function HostedCheckoutSessionPage() {
                     <span className="font-mono text-zh-emeraldDark truncate max-w-[240px]">
                       {activePayment.tx_hash}
                     </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Verifiable Cryptographic Settlement Receipt Inspector */}
+              <div className="mb-6">
+                {!cryptoReceipt ? (
+                  <button
+                    type="button"
+                    onClick={handleInspectReceipt}
+                    disabled={loadingReceipt}
+                    className="w-full rounded-xl bg-white hover:bg-zh-canvas border border-emerald-200 text-zh-emeraldDark font-mono text-xs font-semibold py-2.5 px-4 transition"
+                  >
+                    {loadingReceipt
+                      ? "Verifying SHA-256 Receipt…"
+                      : "✓ View & Download Cryptographic Tax Receipt (zh_rcpt_)"}
+                  </button>
+                ) : (
+                  <div className="rounded-xl bg-zh-obsidian text-slate-200 p-4 space-y-2 text-[11px] font-mono">
+                    <div className="flex items-center justify-between">
+                      <span className="text-emerald-400 font-bold">{cryptoReceipt.receipt.id}</span>
+                      <span className="text-[10px] bg-emerald-500/20 text-emerald-300 px-2 py-0.5 rounded">
+                        Invoice {cryptoReceipt.receipt.invoice_number}
+                      </span>
+                    </div>
+                    <div className="break-all text-[10px] text-slate-400">
+                      SHA-256: <span className="text-slate-200">{cryptoReceipt.receipt.cryptographic_proof.sha256_digest}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleDownloadReceiptJson}
+                      className="w-full mt-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-sans font-semibold text-xs py-2 transition"
+                    >
+                      ⬇ Download Signed JSON Receipt (ERP / Tax)
+                    </button>
                   </div>
                 )}
               </div>
@@ -784,7 +959,7 @@ export default function HostedCheckoutSessionPage() {
               </div>
 
               {/* Token pills for selected chain */}
-              <div className="flex items-center gap-2 mb-7">
+              <div className="flex flex-wrap items-center gap-2 mb-7">
                 <span className="text-xs font-medium text-zh-muted mr-1">Token:</span>
                 {(chainTokenMap.get(selectedChain) ?? []).map((tok) => (
                   <button
@@ -798,6 +973,17 @@ export default function HostedCheckoutSessionPage() {
                     }`}
                   >
                     <span>{tok.symbol}</span>
+                    {tok.symbol === "EURC" && session.presentment_currency === "EUR" && (
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                          selectedToken === tok.symbol
+                            ? "bg-emerald-500/25 text-emerald-300 border border-emerald-400/40"
+                            : "bg-zh-emeraldSoft text-zh-emeraldDark border border-emerald-200"
+                        }`}
+                      >
+                        1:1 EUR · 0 FX
+                      </span>
+                    )}
                     {tok.supports_eip2612 && (
                       <span className="text-[10px] opacity-80 font-normal">Permit</span>
                     )}
@@ -929,11 +1115,11 @@ export default function HostedCheckoutSessionPage() {
                     </div>
                   )}
 
-                  {/* Cross-Chain Flash Relay Selector */}
+                  {/* Cross-Chain ERC-7683 Intent Route Selector */}
                   {selectedChain !== "solana" && (
                     <div>
                       <label className="block text-xs font-medium text-zh-slate mb-1.5">
-                        Cross-Chain Flash Route (Any-Token to Merchant {selectedToken})
+                        ERC-7683 Cross-Chain Intent Route (Any-Token to Merchant {selectedToken})
                       </label>
                       <select
                         value={crossChainOrigin}
@@ -954,9 +1140,70 @@ export default function HostedCheckoutSessionPage() {
                         </option>
                       </select>
                       {routerQuote?.cross_chain_relay && (
-                        <div className="mt-2 rounded-lg bg-zh-emeraldSoft border border-emerald-200 px-3 py-2 text-[11px] text-emerald-950">
-                          <strong>{routerQuote.cross_chain_relay.provider}:</strong>{" "}
-                          {routerQuote.cross_chain_relay.route_note}
+                        <div className="mt-2.5 rounded-xl bg-zh-emeraldSoft/80 border border-emerald-200 p-3.5 text-[11px] text-emerald-950 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-zh-obsidian flex items-center gap-1.5">
+                              <span className="h-2 w-2 rounded-full bg-zh-emerald" />
+                              <span>ERC-7683 Non-Custodial Intent Order</span>
+                            </span>
+                            <div className="flex items-center gap-1.5 font-mono text-[10px]">
+                              <span className="rounded bg-zh-obsidian text-emerald-300 px-1.5 py-0.5 font-semibold">
+                                {routerQuote.cross_chain_relay.standard ?? "ERC-7683"}
+                              </span>
+                              <span className="rounded bg-white border border-emerald-200 text-zh-emeraldDark px-1.5 py-0.5 font-semibold">
+                                {routerQuote.cross_chain_relay.provider} · ~
+                                {routerQuote.cross_chain_relay.estimated_fill_seconds}s
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="rounded-lg bg-white/90 border border-emerald-200/80 p-2.5 space-y-1.5 font-mono text-[10.5px]">
+                            {routerQuote.cross_chain_relay.intent_id && (
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-zh-muted">Intent ID</span>
+                                <span className="font-semibold text-zh-obsidian">
+                                  {routerQuote.cross_chain_relay.intent_id}
+                                </span>
+                              </div>
+                            )}
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-zh-muted">Origin → Destination</span>
+                              <span className="font-semibold text-zh-emeraldDark text-right">
+                                {routerQuote.cross_chain_relay.origin_input_display ??
+                                  routerQuote.cross_chain_relay.origin_asset}{" "}
+                                →{" "}
+                                {routerQuote.cross_chain_relay.destination_output_display ??
+                                  `${routerQuote.display_amount} ${routerQuote.token_symbol}`}
+                              </span>
+                            </div>
+                            {routerQuote.cross_chain_relay.spoke_pool_address && (
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-zh-muted shrink-0">SpokePool</span>
+                                <span
+                                  className="text-zh-obsidian truncate max-w-[235px]"
+                                  title={routerQuote.cross_chain_relay.spoke_pool_address}
+                                >
+                                  {routerQuote.cross_chain_relay.spoke_pool_address}
+                                </span>
+                              </div>
+                            )}
+                            {routerQuote.cross_chain_relay.erc7683_order_hash && (
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-zh-muted shrink-0">Order Hash</span>
+                                <span
+                                  className="text-zh-obsidian"
+                                  title={routerQuote.cross_chain_relay.erc7683_order_hash}
+                                >
+                                  {routerQuote.cross_chain_relay.erc7683_order_hash.slice(0, 14)}…
+                                  {routerQuote.cross_chain_relay.erc7683_order_hash.slice(-10)}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="text-[10.5px] text-emerald-900 leading-relaxed">
+                            {routerQuote.cross_chain_relay.route_note}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -976,15 +1223,15 @@ export default function HostedCheckoutSessionPage() {
                       </>
                     ) : selectedChain === "solana" ? (
                       <span>
-                        Sign Solana {session.merchant.fee_bps > 0 ? "2-Leg Split" : "1-Leg Direct"} Tx ({session.amount_usd} {selectedToken})
+                        Sign Solana {session.merchant.fee_bps > 0 ? "2-Leg Split" : "1-Leg Direct"} Tx ({activeWalletDisplayAmount} {selectedToken})
                       </span>
                     ) : routerQuote?.supports_eip2612_permit ? (
                       <span>
-                        Sign EIP-2612 Permit &amp; Pay {session.amount_usd} {selectedToken}
+                        Sign EIP-2612 Permit &amp; Pay {activeWalletDisplayAmount} {selectedToken}
                       </span>
                     ) : (
                       <span>
-                        Approve &amp; Pay {session.amount_usd} {selectedToken}
+                        Approve &amp; Pay {activeWalletDisplayAmount} {selectedToken}
                       </span>
                     )}
                   </button>
@@ -1012,6 +1259,7 @@ export default function HostedCheckoutSessionPage() {
                               ? {
                                   rail: routerQuote.rail,
                                   feeRoutingMode: routerQuote.fee_routing_mode ?? feeMode,
+                                  nativeFxParity: Boolean(routerQuote.native_fx_parity),
                                   transferLegs: routerQuote.transfer_legs ?? 1,
                                   referencePubkey: routerQuote.solana_reference_pubkey,
                                   merchantNetDisplay: routerQuote.display_amount,
@@ -1021,9 +1269,11 @@ export default function HostedCheckoutSessionPage() {
                               : {
                                   router: routerQuote.router_address,
                                   feeRoutingMode: routerQuote.fee_routing_mode ?? feeMode,
+                                  nativeFxParity: Boolean(routerQuote.native_fx_parity),
                                   permitFrontrunGuard: "try IERC20Permit.permit(...) {} catch {}",
                                   quote: routerQuote.quote,
                                   signature: routerQuote.signature?.slice(0, 34) + "...",
+                                  crossChainIntent: routerQuote.cross_chain_relay,
                                 },
                             null,
                             2,

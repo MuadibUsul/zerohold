@@ -18,12 +18,19 @@ export default function CheckoutIndexPage() {
     e.preventDefault();
     setError(null);
     const raw = input.trim();
-    const match = raw.match(/(zh_cs_[a-zA-Z0-9_]+)/);
-    if (!match?.[1]) {
-      setError("Enter a valid Zerohold Checkout Session ID (starts with zh_cs_live_ or zh_cs_test_) or full checkout URL.");
+    const plMatch = raw.match(/(zh_pl_[a-zA-Z0-9_]+)/);
+    if (plMatch?.[1]) {
+      router.push(`/p/${plMatch[1]}`);
       return;
     }
-    router.push(`/c/${match[1]}`);
+    const csMatch = raw.match(/(zh_cs_[a-zA-Z0-9_]+)/);
+    if (csMatch?.[1]) {
+      router.push(`/c/${csMatch[1]}`);
+      return;
+    }
+    setError(
+      "Enter a valid Zerohold Checkout Session ID (zh_cs_...), Reusable Payment Link ID (zh_pl_...), or full checkout URL.",
+    );
   }
 
   return (
@@ -39,15 +46,15 @@ export default function CheckoutIndexPage() {
             />
           </svg>
           <span className="font-semibold tracking-tight text-zh-obsidian text-lg">
-            Zerohold Hosted Checkout
+            Zerohold Clearing Portal
           </span>
         </div>
 
         <h1 className="text-2xl font-semibold tracking-tight text-zh-obsidian mb-2">
-          Open a Payment Session
+          Open Session or Payment Link
         </h1>
         <p className="text-sm text-zh-slate leading-relaxed mb-6">
-          Paste a checkout session ID (<code className="font-mono text-xs">zh_cs_live_…</code>) provided by a merchant to complete your direct-to-wallet USDC or USDT payment.
+          Paste a checkout session (<code className="font-mono text-xs">zh_cs_…</code>) or reusable multi-currency link (<code className="font-mono text-xs">zh_pl_…</code>) to complete direct-to-treasury USDC/USDT settlement.
         </p>
 
         {error && (
@@ -61,21 +68,21 @@ export default function CheckoutIndexPage() {
             required
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="zh_cs_live_..."
-            aria-label="Checkout Session ID"
+            placeholder="zh_cs_live_... or zh_pl_live_..."
+            aria-label="Checkout Session or Payment Link ID"
             className="w-full rounded-xl border border-zh-border px-3.5 py-2.5 font-mono text-xs text-zh-obsidian focus:outline-none focus:border-zh-emerald"
           />
           <button
             type="submit"
             className="w-full rounded-full bg-zh-obsidian hover:bg-zh-emeraldDark text-white font-medium text-sm py-3 px-5 transition shadow-sm"
           >
-            Continue to Checkout →
+            Continue to Non-Custodial Checkout →
           </button>
         </form>
 
         <div className="mt-6 pt-5 border-t border-zh-border flex items-center justify-between text-xs text-zh-muted">
           <a href={`${SITE_URL}/docs`} className="hover:text-zh-obsidian">
-            Integration Docs
+            v3 API Docs
           </a>
           <a href={`${SITE_URL}/dashboard?onboarding=1`} className="text-zh-emeraldDark hover:underline font-medium">
             Create Merchant Link →

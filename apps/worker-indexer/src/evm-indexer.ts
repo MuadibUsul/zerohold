@@ -9,6 +9,8 @@ import {
 } from "viem";
 import {
   createComplianceScreener,
+  evaluateAmlBehavioralRadar,
+  recordAmlRiskEvent,
   recordComplianceScreening,
   settleSessionCreditDeduction,
   type ComplianceAuditDecision,
@@ -422,10 +424,17 @@ export class EvmChainIndexer {
     const readyCandidates = await this.db.query<{
       session_id: string;
       merchant_id: string;
+      amount_usd_micro: string;
+      aml_alert_webhooks_enabled: boolean;
       payer_address: string;
     }>(
-      `SELECT DISTINCT cs.id AS session_id, cs.merchant_id, op.payer_address
+      `SELECT DISTINCT cs.id AS session_id,
+              cs.merchant_id,
+              cs.amount_usd_micro::text AS amount_usd_micro,
+              COALESCE(m.aml_alert_webhooks_enabled, FALSE) AS aml_alert_webhooks_enabled,
+              op.payer_address
        FROM checkout_sessions cs
+       JOIN merchants m ON m.id = cs.merchant_id
        JOIN (
          SELECT session_id, SUM(raw_amount) AS total_paid, MAX(block_number) AS max_block
          FROM onchain_payments
@@ -441,18 +450,41 @@ export class EvmChainIndexer {
     );
 
     const sessionQuarantineReasons = new Map<string, string>();
+    const sessionHoldReasons = new Map<string, string>();
+    const sessionAlertWebhooksEnabled = new Map<string, boolean>();
     const screeningRecords: Array<{
       sessionId: string;
       merchantId: string;
       result: OfacScreeningResult;
       auditDecision: ComplianceAuditDecision;
     }> = [];
+    const sanctionsRiskEvents: Array<{
+      merchantId: string;
+      sessionId: string;
+      payerAddress: string;
+      amountUsdMicro: bigint;
+      detail: string;
+    }> = [];
 
     for (const cand of readyCandidates.rows) {
-      const res = await this.screener.screenAddress(cand.payer_address, {
-        ...this.screeningOptions,
-        chain: this.chainKey,
-      });
+      sessionAlertWebhooksEnabled.set(cand.session_id, Boolean(cand.aml_alert_webhooks_enabled));
+      const orderAmountMicroUsd = BigInt(cand.amount_usd_micro);
+
+      const [res, radar] = await Promise.all([
+        this.screener.screenAddress(cand.payer_address, {
+          ...this.screeningOptions,
+          chain: this.chainKey,
+        }),
+        evaluateAmlBehavioralRadar(this.db, {
+          merchantId: cand.merchant_id,
+          sessionId: cand.session_id,
+          payerAddress: cand.payer_address,
+          chain: this.chainKey,
+          orderAmountMicroUsd,
+          actionOverrideOnBlock: "COMPLIANCE_QUARANTINED",
+        }),
+      ]);
+
       if (!res.allowed) {
         const reason =
           res.decision === "BLOCK_HIGH_RISK_KYT"
@@ -461,6 +493,14 @@ export class EvmChainIndexer {
               ? `Payer ${cand.payer_address} quarantined by sanctions screening (${res.source})`
               : `Sanctions oracle verification unavailable (${res.error ?? res.source}) — quarantined pending compliance review`;
         sessionQuarantineReasons.set(cand.session_id, reason);
+        sessionHoldReasons.delete(cand.session_id);
+        sanctionsRiskEvents.push({
+          merchantId: cand.merchant_id,
+          sessionId: cand.session_id,
+          payerAddress: cand.payer_address,
+          amountUsdMicro: orderAmountMicroUsd,
+          detail: reason,
+        });
         screeningRecords.push({
           sessionId: cand.session_id,
           merchantId: cand.merchant_id,
@@ -479,10 +519,26 @@ export class EvmChainIndexer {
           result: res,
           auditDecision: "ALLOW",
         });
+        if (radar.action === "BLOCK") {
+          const blockReason =
+            radar.reason ??
+            `Payer ${cand.payer_address} quarantined by Zerohold AML Radar (${radar.ruleTriggered ?? "DYNAMIC_DENYLIST"})`;
+          sessionQuarantineReasons.set(cand.session_id, blockReason);
+          sessionHoldReasons.delete(cand.session_id);
+        } else if (
+          radar.action === "COMPLIANCE_HOLD" &&
+          !sessionQuarantineReasons.has(cand.session_id)
+        ) {
+          sessionHoldReasons.set(
+            cand.session_id,
+            radar.reason ?? "Held for AML velocity / anti-structuring compliance review",
+          );
+        }
       }
     }
 
     const quarantinedSessionIds = [...sessionQuarantineReasons.keys()];
+    const heldSessionIds = [...sessionHoldReasons.keys()];
 
     const client = await this.db.connect();
     try {
@@ -496,6 +552,20 @@ export class EvmChainIndexer {
           context: "INDEXER_SETTLEMENT",
           result: rec.result,
           auditDecision: rec.auditDecision,
+        });
+      }
+
+      for (const sEvt of sanctionsRiskEvents) {
+        await recordAmlRiskEvent(client, {
+          merchantId: sEvt.merchantId,
+          sessionId: sEvt.sessionId,
+          chain: this.chainKey,
+          payerAddress: sEvt.payerAddress,
+          ruleTriggered: "SANCTIONS_QUARANTINE",
+          severity: "CRITICAL",
+          actionTaken: "COMPLIANCE_QUARANTINED",
+          amountUsdMicro: sEvt.amountUsdMicro,
+          detail: sEvt.detail,
         });
       }
 
@@ -515,6 +585,10 @@ export class EvmChainIndexer {
                  THEN 'COMPLIANCE_QUARANTINED'::session_status
                WHEN sub.total_paid >= COALESCE(cs.expected_raw_amount, cs.base_raw_amount)
                     AND ($1::bigint - sub.max_block + 1) >= LEAST($2::bigint, cs.required_confirmations::bigint)
+                    AND cs.id = ANY($5::text[])
+                 THEN 'COMPLIANCE_HOLD'::session_status
+               WHEN sub.total_paid >= COALESCE(cs.expected_raw_amount, cs.base_raw_amount)
+                    AND ($1::bigint - sub.max_block + 1) >= LEAST($2::bigint, cs.required_confirmations::bigint)
                  THEN 'PAID'::session_status
                WHEN sub.total_paid < COALESCE(cs.expected_raw_amount, cs.base_raw_amount)
                     AND ($1::bigint - sub.max_block + 1) >= LEAST($2::bigint, cs.required_confirmations::bigint)
@@ -527,6 +601,7 @@ export class EvmChainIndexer {
                WHEN sub.total_paid >= COALESCE(cs.expected_raw_amount, cs.base_raw_amount)
                     AND ($1::bigint - sub.max_block + 1) >= LEAST($2::bigint, cs.required_confirmations::bigint)
                     AND NOT (cs.id = ANY($4::text[]))
+                    AND NOT (cs.id = ANY($5::text[]))
                  THEN COALESCE(cs.paid_at, NOW())
                ELSE cs.paid_at
              END
@@ -540,7 +615,13 @@ export class EvmChainIndexer {
            AND (cs.status IN ('OPEN', 'DETECTED', 'CONFIRMING', 'GRACE')
                 OR (cs.status = 'EXPIRED' AND cs.grace_expires_at > NOW()))
          RETURNING cs.id, cs.merchant_id, cs.status::text, cs.rail::text`,
-        [headNumber.toString(), this.requiredConfirmations.toString(), this.chainKey, quarantinedSessionIds],
+        [
+          headNumber.toString(),
+          this.requiredConfirmations.toString(),
+          this.chainKey,
+          quarantinedSessionIds,
+          heldSessionIds,
+        ],
       );
 
       const settledIds: string[] = [];
@@ -576,7 +657,27 @@ export class EvmChainIndexer {
             `UPDATE checkout_sessions SET compliance_hold_reason = $1 WHERE id = $2`,
             [reason, row.id],
           );
-          // Workstream 4.3: Suppress checkout.session.completed webhook dispatch completely!
+          // Workstream 4.3 & v5 AML Radar: ALWAYS suppress checkout.session.completed; opt-in alert webhook only!
+          if (sessionAlertWebhooksEnabled.get(row.id) === true) {
+            await enqueueSessionWebhookEvent(client, {
+              sessionId: row.id,
+              eventType: "checkout.session.compliance_quarantined",
+            });
+          }
+        } else if (row.status === "COMPLIANCE_HOLD") {
+          const reason =
+            sessionHoldReasons.get(row.id) ??
+            "Held for AML behavioral velocity / anti-structuring review — webhook suppressed";
+          await client.query(
+            `UPDATE checkout_sessions SET compliance_hold_reason = $1 WHERE id = $2`,
+            [reason, row.id],
+          );
+          if (sessionAlertWebhooksEnabled.get(row.id) === true) {
+            await enqueueSessionWebhookEvent(client, {
+              sessionId: row.id,
+              eventType: "checkout.session.compliance_hold",
+            });
+          }
         } else if (row.status === "UNDERPAID") {
           await enqueueSessionWebhookEvent(client, {
             sessionId: row.id,

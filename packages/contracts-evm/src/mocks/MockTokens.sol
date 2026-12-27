@@ -52,3 +52,38 @@ contract MockSanctionsOracle {
         return _sanctioned[subject];
     }
 }
+
+/// @notice Minimal ERC-1271 Smart Account / Enterprise Safe Multisig mock for verifying
+///         Passkey / Smart Wallet / Treasury Multisig mandates and quote signers.
+contract MockERC1271SmartWallet {
+    bytes4 internal constant MAGICVALUE = 0x1626ba7e;
+    address public ownerSigner;
+
+    constructor(address _ownerSigner) {
+        ownerSigner = _ownerSigner;
+    }
+
+    function approveToken(address token, address spender, uint256 amount) external {
+        ERC20(token).approve(spender, amount);
+    }
+
+    function callTarget(address target, bytes calldata data) external returns (bytes memory) {
+        (bool ok, bytes memory ret) = target.call(data);
+        require(ok, "SmartWallet call failed");
+        return ret;
+    }
+
+    function isValidSignature(bytes32 hash, bytes memory signature) external view returns (bytes4) {
+        if (signature.length != 65) return 0xffffffff;
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        assembly {
+            r := mload(add(signature, 0x20))
+            s := mload(add(signature, 0x40))
+            v := byte(0, mload(add(signature, 0x60)))
+        }
+        address recovered = ecrecover(hash, v, r, s);
+        return recovered == ownerSigner ? MAGICVALUE : bytes4(0xffffffff);
+    }
+}
